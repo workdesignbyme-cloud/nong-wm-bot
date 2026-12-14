@@ -1066,6 +1066,22 @@ def callback():
     return "OK", 200
 
 
+
+@app.get("/staging-status")
+def staging_status():
+    """Read-only staging diagnostic. Never exposes secret values or writes to Sheets."""
+    return {
+        "ok": True,
+        "service": "nong-wm-bot-staging",
+        "intake_module_loaded": callable(handle_intake) and callable(is_intake_request),
+        "google_service_account_configured": bool(GOOGLE_SERVICE_ACCOUNT_JSON),
+        "test_spreadsheet_configured": bool(GOOGLE_SHEET_ID),
+        "jobs_sheet_configured": bool(WM_JOBS_SHEET_ID),
+        "crm_sheet_configured": bool(WM_CRM_SHEET_ID),
+        "production_webhook_changed": False,
+        "writes_performed": False
+    }, 200
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
 
