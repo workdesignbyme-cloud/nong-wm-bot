@@ -639,6 +639,8 @@ def process_and_send_reply(user_id):
                 "source": "LINE Official Account",
                 "jobs_sheet_id": WM_JOBS_SHEET_ID,
                 "crm_sheet_id": WM_CRM_SHEET_ID,
+                "jobs_tab": os.environ.get("WM_JOBS_TAB", "รายการงานและกำไร"),
+                "crm_tab": os.environ.get("WM_CRM_TAB", "ประวัติรวม"),
             }, _sheets_request)
         except Exception:
             app.logger.exception("Structured WM intake failed")
