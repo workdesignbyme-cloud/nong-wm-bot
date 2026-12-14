@@ -24,7 +24,7 @@ from task_management import TaskManager
 LINE_ACCESS_TOKEN = os.environ.get("LINE_ACCESS_TOKEN", "").strip()
 LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GOOGLE_SHEET_ID = os.environ.get("GOOGLE_SHEET_ID", "10qPeBEzVye8cc5o9j6YMD9AEai8bS7qsyUuu3Y_rdfU").strip()
+GOOGLE_SHEET_ID = os.environ.get("GOOGLE_SHEET_ID", "").strip()
 GOOGLE_SHEET_TAB = os.environ.get("GOOGLE_SHEET_TAB", "LINE_Leads").strip() or "LINE_Leads"
 GOOGLE_SERVICE_ACCOUNT_JSON = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
 CUSTOMER_ID_HASH_SALT = os.environ.get("CUSTOMER_ID_HASH_SALT", "").strip()
@@ -488,6 +488,9 @@ def classify_customer_event(text):
 
 def log_customer_event(line_user_id, customer_text, ai_reply, image_received=False, source="LINE Official Account"):
     """Log only derived labels and a pseudonymous key, never raw messages or payment details."""
+    if not GOOGLE_SHEET_ID:
+        app.logger.warning("LINE lead persistence paused: no approved GOOGLE_SHEET_ID is configured")
+        return None
     if not CUSTOMER_ID_HASH_SALT:
         raise RuntimeError("CUSTOMER_ID_HASH_SALT is not configured")
     ensure_sheet_ready()
