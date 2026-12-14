@@ -52,7 +52,7 @@ def is_intake_request(user_id, text, image_received=False, source="LINE Official
     with _lock:
         if key in _states:
             return True
-    normalized = re.sub(r"\\s+", " ", (text or "").strip().casefold())
+    normalized = re.sub(r"\s+", " ", (text or "").strip().casefold())
     if not normalized or normalized in _NON_INTAKE_EXACT:
         return False
     return any(term.casefold() in normalized for term in _INTAKE_KEYWORDS)
@@ -99,7 +99,7 @@ def handle_intake(user_id, text, image_received, config, sheets_request):
                 if not jobs_id or not crm_id:
                     raise RuntimeError("Jobs/CRM sheet IDs are not configured")
                 now = datetime.now(timezone.utc).astimezone().isoformat(timespec="minutes")
-                detail = "\\n".join(state["items"])[:45000]
+                detail = "\n".join(state["items"])[:45000]
                 customer = config.get("customer_name") or "ลูกค้า LINE (รอระบุชื่อ)"
                 jobs_headers = ["สถานะ", "วันที่", "ลูกค้า", "รายละเอียดงาน", "ยอดรวม", "ชำระแล้ว", "หัก 3%", "ยอดค้าง", "ต้นทุนรวม", "กำไรสุทธิ"]
                 crm_headers = ["ลูกค้า / ข้อความอ้างอิง", "วันที่", "รายละเอียดงาน / รายการ", "ยอด (บาท)", "สถานะ / ประเภท", "ไฟล์และแท็บ", "แหล่งต้นทาง"]
@@ -109,13 +109,13 @@ def handle_intake(user_id, text, image_received, config, sheets_request):
                 _append(sheets_request, crm_id, crm_tab, "G", [customer, now, detail, "", "รอตรวจสอบข้อมูล", "ไฟล์แนบใน LINE (ถ้ามี)", config.get("source", "LINE Official Account")])
                 state["saved"] = True
                 state["phase"] = "saved"
-                return "รับรายละเอียดเรียบร้อยแล้วค่ะ ✅\\nแอดมินจะตรวจสอบข้อมูลและติดต่อกลับเพื่อสอบถามส่วนที่จำเป็นและประเมินราคาค่ะ ยังไม่มีการยืนยันราคา รับชำระเงิน หรือออกเอกสารนะคะ"
+                return "รับรายละเอียดเรียบร้อยแล้วค่ะ ✅\nแอดมินจะตรวจสอบข้อมูลและติดต่อกลับเพื่อสอบถามส่วนที่จำเป็นและประเมินราคาค่ะ ยังไม่มีการยืนยันราคา รับชำระเงิน หรือออกเอกสารนะคะ"
             except Exception:
                 return "บันทึกบรีฟไม่สำเร็จค่ะ ข้อมูลยังไม่ถูกยืนยันในระบบ แอดมินจะตรวจสอบให้นะคะ"
         elif state["phase"] == "saved":
             return None
 
         if state["phase"] == "review":
-            preview = "\\n".join(f"• {item}" for item in state["items"])
-            return "ได้รับรายละเอียดดังนี้ค่ะ กรุณาตรวจสอบ\\n" + preview + "\\n\\nหากถูกต้องพิมพ์ “ยืนยัน” หากต้องการเพิ่มหรือแก้ไขพิมพ์ “แก้ไข” ค่ะ"
+            preview = "\n".join(f"• {item}" for item in state["items"])
+            return "ได้รับรายละเอียดดังนี้ค่ะ กรุณาตรวจสอบ\n" + preview + "\n\nหากถูกต้องพิมพ์ “ยืนยัน” หากต้องการเพิ่มหรือแก้ไขพิมพ์ “แก้ไข” ค่ะ"
         return None
