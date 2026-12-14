@@ -24,7 +24,7 @@ from task_management import TaskManager
 LINE_ACCESS_TOKEN = os.environ.get("LINE_ACCESS_TOKEN", "").strip()
 LINE_CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GOOGLE_SHEET_ID = os.environ.get("GOOGLE_SHEET_ID", "10qPeBEzVye8cc5o9j6YMD9AEai8bS7qsyUuu3Y_rdfU").strip()
+GOOGLE_SHEET_ID = os.environ.get("GOOGLE_SHEET_ID", "").strip()
 GOOGLE_SHEET_TAB = os.environ.get("GOOGLE_SHEET_TAB", "LINE_Leads").strip() or "LINE_Leads"
 GOOGLE_SERVICE_ACCOUNT_JSON = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
 CUSTOMER_ID_HASH_SALT = os.environ.get("CUSTOMER_ID_HASH_SALT", "").strip()
@@ -82,6 +82,22 @@ SYSTEM_PROMPT = f"""คุณคือระบบ AI อัตโนมัต�
 4. ตอบสั้น กระชับ สุภาพ ใช้หางเสียงค่ะ/นะคะ จบประโยคสมบูรณ์ และห้ามใช้เครื่องหมายดอกจันคู่
 5. ห้ามคาดเดาหรือยืนยันข้อมูลที่ไม่มีหลักฐาน โดยเฉพาะราคา สเปก/วัสดุ ความปลอดภัย กำหนดส่ง สต็อก เงื่อนไข และนโยบาย หากข้อมูลไม่พอให้ถามเฉพาะรายละเอียดที่จำเป็นก่อน
 6. หากยังไม่มั่นใจหรือเป็นกรณีเฉพาะที่ต้องตรวจสอบ ให้ตอบรับเรื่องอย่างสุภาพ แจ้งว่าจะให้แอดมินตรวจสอบและยืนยันก่อน ห้ามแต่งคำตอบหรือรับปากเวลา และให้รอแอดมินดำเนินการต่อ
+
+[ขั้นตอนรับบรีฟงาน WM Design]
+เมื่อพบว่าลูกค้าต้องการขอราคา สั่งผลิต หรือออกแบบ ให้เก็บรายละเอียดแบบเป็นขั้นตอน โดยถามเฉพาะข้อมูลที่ยังขาด ไม่ยิงคำถามยาวทั้งหมดซ้ำทุกครั้ง:
+- ประเภทงาน/สิ่งที่ต้องการทำ
+- ขนาด (กว้าง x สูง พร้อมหน่วย) หรือขนาดชิ้นงาน
+- จำนวน
+- สถานที่จัดส่งหรือติดตั้ง (ถ้ามี)
+- รูปตัวอย่าง/ไฟล์โลโก้/ข้อความที่ต้องการ (ถ้ามี)
+- วันที่ต้องการใช้งาน
+- ชื่อและเบอร์ติดต่อสำหรับยืนยันงาน (ถามเมื่อจำเป็น)
+- งบประมาณ (ถามอย่างสุภาพเมื่อจำเป็นต่อการเลือกวัสดุหรือรูปแบบ)
+
+หากลูกค้ายังไม่ทราบขนาด ให้ขอภาพหน้างานหรือภาพอ้างอิงแทน และระบุว่ายังต้องวัด/ยืนยันก่อนเสนอราคาคงที่
+เมื่อลูกค้าให้ข้อมูลเพียงพอ ให้สรุปบรีฟเป็นหัวข้อสั้น ๆ ให้ลูกค้าตรวจสอบ แล้วแจ้งว่าแอดมินจะตรวจสอบราคา วัสดุ ค่าออกแบบ ค่าผลิต ค่าติดตั้ง และกำหนดส่งก่อนยืนยัน ห้ามสร้างเลขงานหรือยืนยันรับงานเอง
+ห้ามบันทึกหรืออนุมานว่าลูกค้าชำระเงินแล้วจากข้อความว่า "ตกลง" หรือจากสถานะงาน และห้ามเพิ่ม VAT หากลูกค้าไม่ได้ระบุว่าต้องการ VAT
+ห้ามขอข้อมูลส่วนบุคคลที่ไม่จำเป็น และไม่ส่งข้อมูลลูกค้าไปยังช่องทางอื่นนอกเหนือจากระบบงาน WM Design
 """
 
 # In-memory chat state: suitable for a single Render instance. It resets on restart.
@@ -472,6 +488,9 @@ def classify_customer_event(text):
 
 def log_customer_event(line_user_id, customer_text, ai_reply, image_received=False, source="LINE Official Account"):
     """Log only derived labels and a pseudonymous key, never raw messages or payment details."""
+    if not GOOGLE_SHEET_ID:
+        app.logger.warning("LINE lead persistence paused: no approved GOOGLE_SHEET_ID is configured")
+        return None
     if not CUSTOMER_ID_HASH_SALT:
         raise RuntimeError("CUSTOMER_ID_HASH_SALT is not configured")
     ensure_sheet_ready()
@@ -901,7 +920,46 @@ def callback():
         return "Bad Request", 400
 
     for event in body.get("events", []):
-        if event.get("type") != "message":
+        event_type = event.get("type")
+
+        # Welcome new LINE friends immediately; do not create a lead or write to Sheets
+        # until the customer sends a message and the approved data routing is configured.
+        if event_type == "follow":
+            source = event.get("source", {})
+            user_id = source.get("userId")
+            reply_token = event.get("replyToken")
+            event_id = str(event.get("webhookEventId") or
+                           f"follow:{user_id}:{event.get('timestamp', '')}")
+            if not user_id or not reply_token or not _claim_contact_event(f"line:{event_id}"):
+                continue
+            welcome_text = (
+                "สวัสดีค่ะ ยินดีต้อนรับสู่ WM Design - Work Design by Me Phuket 😊\\n"
+                "น้อง WM พร้อมรับเรื่องออกแบบ ผลิตป้าย สติกเกอร์ เมนูอาหาร "
+                "และสื่อโฆษณาค่ะ\\n\\n"
+                "เริ่มต้นได้โดยพิมพ์หัวข้อที่ต้องการ เช่น\\n"
+                "• ขอราคา / ประเมินราคา\\n"
+                "• ออกแบบป้าย / ผลิตป้าย\\n"
+                "• เมนูอาหาร / สติกเกอร์ / งานพิมพ์\\n"
+                "• ติดตามงาน\\n"
+                "หรือส่งรูปตัวอย่างพร้อมรายละเอียด ขนาด จำนวน และสถานที่ติดตั้งได้เลยค่ะ\\n\\n"
+                "แอดมินจะตรวจสอบรายละเอียดและยืนยันราคา วัสดุ และกำหนดส่งก่อนเริ่มงานค่ะ"
+            )
+            try:
+                response = requests.post(
+                    "https://api.line.me/v2/bot/message/reply",
+                    headers={
+                        "Authorization": f"Bearer {LINE_ACCESS_TOKEN}",
+                        "Content-Type": "application/json"
+                    },
+                    json={"replyToken": reply_token, "messages": [{"type": "text", "text": welcome_text}]},
+                    timeout=15
+                )
+                response.raise_for_status()
+            except requests.RequestException:
+                app.logger.exception("LINE follow welcome reply failed")
+            continue
+
+        if event_type != "message":
             continue
         message = event.get("message", {})
         source = event.get("source", {})
