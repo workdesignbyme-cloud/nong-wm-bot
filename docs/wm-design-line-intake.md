@@ -23,7 +23,7 @@ The assistant prompt guides the conversation to collect only missing details:
 The assistant must summarize the brief for customer confirmation and leave price, materials, VAT, payment state, and delivery commitment for admin confirmation. VAT is included only when explicitly requested. Job status must not be used to infer payment status.
 
 ## Current persistence limitation
-The current application has a legacy single-spreadsheet setting with a fallback spreadsheet ID and may create `LINE_Leads`, `WM_Tasks`, `WM_Task_Events`, and promo tabs in that workbook. Do not point this setting at any of the four owner-approved WM Design workbooks without inspecting each workbook's existing tab/column schema and mapping each data domain explicitly.
+The current application has a legacy single-spreadsheet setting. The staging branch removes the fallback spreadsheet ID and fails closed when no explicit GOOGLE_SHEET_ID is configured, so lead persistence is paused until the approved mapping is implemented. If an ID is configured later, the legacy code may create `LINE_Leads`, `WM_Tasks`, `WM_Task_Events`, and promo tabs in that workbook. Do not point this setting at any of the four owner-approved WM Design workbooks without inspecting each workbook's existing tab/column schema and mapping each data domain explicitly.
 
 The four approved workbooks are:
 1. Jobs and profit 2569
