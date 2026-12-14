@@ -58,8 +58,11 @@ def _append(sheets_request, spreadsheet_id, tab, col_end, row):
 
 def _review(state):
     preview = "\n".join(f"• {item}" for item in state["items"])
-    return ("ได้รับรายละเอียดดังนี้ค่ะ กรุณาตรวจสอบ\n" + preview +
-            "\n\nหากถูกต้องพิมพ์ “ยืนยัน” หากต้องการเพิ่มหรือแก้ไขพิมพ์ “แก้ไข” ค่ะ")
+    return ("น้อง WM ตรวจสอบและรวบรวมข้อมูลที่ได้รับแล้วค่ะ กรุณาตรวจสอบรายการด้านล่างอีกครั้งนะคะ\n\n"
+            + preview
+            + "\n\nหากข้อมูลถูกต้อง กรุณาพิมพ์คำว่า “ยืนยัน” ส่งกลับมาในแชตนี้ค่ะ "
+              "ระบบจึงจะบันทึกรับบรีฟและส่งให้แอดมินตรวจสอบต่อค่ะ\n"
+              "หากต้องการเพิ่มหรือแก้ไขข้อมูล พิมพ์ “แก้ไข” แล้วส่งรายละเอียดเพิ่มเติมได้เลยค่ะ")
 
 def handle_intake(user_id, text, image_received, config, sheets_request):
     """Collect free-form messages; respond to completion marker, then save on confirmation."""
