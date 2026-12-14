@@ -1067,6 +1067,43 @@ def callback():
 
 
 
+
+@app.get("/staging-intake-test")
+def staging_intake_test():
+    token = os.environ.get("WM_STAGING_TEST_TOKEN", "")
+    supplied = request.args.get("token", "")
+    if not token or not hmac.compare_digest(token, supplied):
+        return {"ok": False, "error": "Not found"}, 404
+    if not GOOGLE_SHEET_ID:
+        return {"ok": False, "error": "Test spreadsheet is not configured"}, 503
+    test_user = "STAGING_ACCEPTANCE_TEST"
+    config = {
+        "source": "STAGING ACCEPTANCE TEST",
+        "jobs_sheet_id": GOOGLE_SHEET_ID,
+        "crm_sheet_id": GOOGLE_SHEET_ID,
+        "jobs_tab": "BOT_INTAKE_TEST_JOBS",
+        "crm_tab": "BOT_INTAKE_TEST_CRM",
+        "customer_name": "WM Design staging test"
+    }
+    try:
+        first = handle_intake(test_user, "ทดสอบรับบรีฟ WM Design", False, config, _sheets_request)
+        second = handle_intake(test_user, "ประเภทงาน: ทดสอบระบบ | ขนาด: 100 x 50 ซม. | จำนวน: 1 ชิ้น", False, config, _sheets_request)
+        review = handle_intake(test_user, "ครบ", False, config, _sheets_request)
+        saved = handle_intake(test_user, "ยืนยัน", False, config, _sheets_request)
+        return {
+            "ok": bool(first and review and saved and "เรียบร้อยแล้ว" in saved),
+            "first_reply_sent": bool(first),
+            "second_message_waited": second is None,
+            "review_shown": bool(review and "100 x 50" in review),
+            "confirmation_saved": bool(saved and "เรียบร้อยแล้ว" in saved),
+            "destination": "test spreadsheet only",
+            "jobs_tab": config["jobs_tab"],
+            "crm_tab": config["crm_tab"]
+        }, 200
+    except Exception:
+        app.logger.exception("Staging intake acceptance test failed")
+        return {"ok": False, "error": "Acceptance test failed; inspect staging logs"}, 500
+
 @app.get("/staging-status")
 def staging_status():
     """Read-only staging diagnostic. Never exposes secret values or writes to Sheets."""
