@@ -1101,6 +1101,59 @@ def staging_sheets_test():
         app.logger.exception("Staging Google Sheets connectivity test failed")
         return {"ok": False, "error": "Google Sheets test failed; inspect staging app logs"}, 500
 
+@app.get("/staging-intake-test")
+def staging_intake_test():
+    token = os.environ.get("WM_STAGING_TEST_TOKEN", "")
+    supplied = request.args.get("token", "")
+    if not token or not hmac.compare_digest(token, supplied):
+        return {"ok": False, "error": "unauthorized"}, 401
+    if WM_JOBS_SHEET_ID != GOOGLE_SHEET_ID or WM_CRM_SHEET_ID != GOOGLE_SHEET_ID:
+        return {"ok": False, "error": "staging destinations are not isolated"}, 409
+    test_user = "staging-acceptance-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    config = {
+        "source": "STAGING TEST",
+        "jobs_sheet_id": WM_JOBS_SHEET_ID,
+        "crm_sheet_id": WM_CRM_SHEET_ID,
+        "jobs_tab": os.environ.get("WM_JOBS_TAB", "BOT_TEST_JOBS"),
+        "crm_tab": os.environ.get("WM_CRM_TAB", "BOT_TEST_CRM"),
+    }
+    steps = [
+        ("เริ่มรับงาน", False),
+        ("งานทดสอบระบบรับบรีฟ", False),
+        ("100 x 50 ซม.", False),
+        ("1 ชิ้น", False),
+        ("ภูเก็ต (ทดสอบ)", False),
+        ("ไม่มีไฟล์แนบ", False),
+        ("31/12/2026", False),
+        ("ลูกค้าทดสอบ WM", False),
+        ("0800000000", False),
+        ("ทดสอบเท่านั้น", False),
+    ]
+    try:
+        replies = []
+        for message, has_image in steps:
+            replies.append(handle_intake(test_user, message, has_image, config, _sheets_request))
+        final_reply = handle_intake(test_user, "ยืนยันบรีฟ", False, config, _sheets_request)
+        base = "https://sheets.googleapis.com/v4/spreadsheets/" + GOOGLE_SHEET_ID + "/values/"
+        jobs_tab = requests.utils.quote("'" + config["jobs_tab"] + "'!A:J", safe="")
+        crm_tab = requests.utils.quote("'" + config["crm_tab"] + "'!A:G", safe="")
+        jobs = _sheets_request("GET", base + jobs_tab).json().get("values", [])
+        crm = _sheets_request("GET", base + crm_tab).json().get("values", [])
+        jobs_ok = any(len(row) > 2 and row[2] == "ลูกค้าทดสอบ WM" for row in jobs[1:])
+        crm_ok = any(len(row) > 0 and row[0] == "ลูกค้าทดสอบ WM" for row in crm[1:])
+        return {
+            "ok": bool(final_reply and jobs_ok and crm_ok),
+            "flow_steps": len(replies),
+            "jobs_tab_write_verified": jobs_ok,
+            "crm_tab_write_verified": crm_ok,
+            "final_reply": final_reply,
+            "production_line_webhook_changed": False,
+        }, 200 if jobs_ok and crm_ok else 500
+    except Exception:
+        app.logger.exception("Staging intake acceptance test failed")
+        return {"ok": False, "error": "Acceptance test failed; inspect staging logs"}, 500
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
 
