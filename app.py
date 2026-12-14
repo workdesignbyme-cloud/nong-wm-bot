@@ -643,8 +643,8 @@ def process_and_send_reply(user_id):
                 "crm_sheet_id": WM_CRM_SHEET_ID,
                 "ledger_sheet_id": WM_LEDGER_SHEET_ID,
                 "docs_sheet_id": WM_DOCS_SHEET_ID,
-                "jobs_tab": os.environ.get("WM_JOBS_TAB", "รายการงานและกำไร"),
-                "crm_tab": os.environ.get("WM_CRM_TAB", "ประวัติรวม"),
+                "jobs_tab": "WM_BOT_INTAKE",
+                "crm_tab": "WM_BOT_CUSTOMERS",
             }, _sheets_request)
         except Exception:
             app.logger.exception("Structured WM intake failed")
