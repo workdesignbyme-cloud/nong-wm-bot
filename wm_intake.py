@@ -57,9 +57,9 @@ def _append(sheets_request, spreadsheet_id, tab, col_end, row):
                    json={"majorDimension": "ROWS", "values": [row]})
 
 def _review(state):
-    preview = "\\n".join(f"• {item}" for item in state["items"])
-    return ("ได้รับรายละเอียดดังนี้ค่ะ กรุณาตรวจสอบ\\n" + preview +
-            "\\n\\nหากถูกต้องพิมพ์ “ยืนยัน” หากต้องการเพิ่มหรือแก้ไขพิมพ์ “แก้ไข” ค่ะ")
+    preview = "\n".join(f"• {item}" for item in state["items"])
+    return ("ได้รับรายละเอียดดังนี้ค่ะ กรุณาตรวจสอบ\n" + preview +
+            "\n\nหากถูกต้องพิมพ์ “ยืนยัน” หากต้องการเพิ่มหรือแก้ไขพิมพ์ “แก้ไข” ค่ะ")
 
 def handle_intake(user_id, text, image_received, config, sheets_request):
     """Collect free-form messages; respond to completion marker, then save on confirmation."""
@@ -75,7 +75,8 @@ def handle_intake(user_id, text, image_received, config, sheets_request):
         if any(p.casefold() in {"ยกเลิก", "ยกเลิกรับบรีฟ"} for p in parts):
             _states.pop(key, None)
             return "ยกเลิกการรวบรวมรายละเอียดแล้วค่ะ หากต้องการส่งงานใหม่ สามารถพิมพ์รายละเอียดเข้ามาได้เลยค่ะ"
-        if state is None:
+        new_state = state is None
+        if new_state:
             state = {"items": [], "phase": "collecting", "saved": False}
             _states[key] = state
             if parts and parts[0].casefold() == "ครบ":
@@ -94,7 +95,7 @@ def handle_intake(user_id, text, image_received, config, sheets_request):
                     return "ยังไม่ได้รับรายละเอียดค่ะ ส่งข้อมูลหรือรูปตัวอย่างก่อน แล้วพิมพ์ “ครบ” นะคะ"
                 state["phase"] = "review"
                 return _review(state)
-            return START_REPLY if len(state["items"]) == len(parts) else None
+            return START_REPLY if new_state else None
         if state["phase"] == "review":
             command = (parts[-1] if parts else "").casefold()
             if command in {"แก้ไข", "เพิ่มข้อมูล"}:
@@ -111,7 +112,7 @@ def handle_intake(user_id, text, image_received, config, sheets_request):
             if not jobs_id or not crm_id:
                 raise RuntimeError("Jobs/CRM sheet IDs are not configured")
             now = datetime.now(timezone.utc).astimezone().isoformat(timespec="minutes")
-            detail = "\\n".join(state["items"])[:45000]
+            detail = "\n".join(state["items"])[:45000]
             customer = config.get("customer_name") or "ลูกค้า LINE (รอระบุชื่อ)"
             jobs_headers = ["สถานะ", "วันที่", "ลูกค้า", "รายละเอียดงาน", "ยอดรวม", "ชำระแล้ว", "หัก 3%", "ยอดค้าง", "ต้นทุนรวม", "กำไรสุทธิ"]
             crm_headers = ["ลูกค้า / ข้อความอ้างอิง", "วันที่", "รายละเอียดงาน / รายการ", "ยอด (บาท)", "สถานะ / ประเภท", "ไฟล์และแท็บ", "แหล่งต้นทาง"]
@@ -123,5 +124,5 @@ def handle_intake(user_id, text, image_received, config, sheets_request):
                     [customer, now, detail, "", "รอตรวจสอบข้อมูล", "ไฟล์แนบใน LINE (โปรดตรวจสอบในแชต)", config.get("source", "LINE Official Account")])
             state["saved"] = True
             state["phase"] = "saved"
-            return "รับรายละเอียดเรียบร้อยแล้วค่ะ ✅\\nแอดมินจะตรวจสอบข้อมูลและติดต่อกลับเพื่อสอบถามส่วนที่จำเป็นและประเมินราคาค่ะ ยังไม่มีการยืนยันราคา รับชำระเงิน หรือออกเอกสารนะคะ"
+            return "รับรายละเอียดเรียบร้อยแล้วค่ะ ✅\nแอดมินจะตรวจสอบข้อมูลและติดต่อกลับเพื่อสอบถามส่วนที่จำเป็นและประเมินราคาค่ะ ยังไม่มีการยืนยันราคา รับชำระเงิน หรือออกเอกสารนะคะ"
         return None
