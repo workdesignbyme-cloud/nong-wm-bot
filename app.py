@@ -1109,49 +1109,45 @@ def staging_intake_test():
         return {"ok": False, "error": "unauthorized"}, 401
     if WM_JOBS_SHEET_ID != GOOGLE_SHEET_ID or WM_CRM_SHEET_ID != GOOGLE_SHEET_ID:
         return {"ok": False, "error": "staging destinations are not isolated"}, 409
-    test_user = "staging-acceptance-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    test_user = "staging-freeform-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     config = {
         "source": "STAGING TEST",
         "jobs_sheet_id": WM_JOBS_SHEET_ID,
         "crm_sheet_id": WM_CRM_SHEET_ID,
         "jobs_tab": os.environ.get("WM_JOBS_TAB", "BOT_TEST_JOBS"),
         "crm_tab": os.environ.get("WM_CRM_TAB", "BOT_TEST_CRM"),
+        "customer_name": "ลูกค้าทดสอบ WM (Freeform)",
     }
-    steps = [
-        ("เริ่มรับงาน", False),
-        ("งานทดสอบระบบรับบรีฟ", False),
-        ("100 x 50 ซม.", False),
-        ("1 ชิ้น", False),
-        ("ภูเก็ต (ทดสอบ)", False),
-        ("ไม่มีไฟล์แนบ", False),
-        ("31/12/2026", False),
-        ("ลูกค้าทดสอบ WM", False),
-        ("0800000000", False),
-        ("ทดสอบเท่านั้น", False),
-    ]
     try:
-        replies = []
-        for message, has_image in steps:
-            replies.append(handle_intake(test_user, message, has_image, config, _sheets_request))
-        final_reply = handle_intake(test_user, "ยืนยันบรีฟ", False, config, _sheets_request)
+        first = handle_intake(test_user, "สวัสดีค่ะ สนใจทำป้ายหน้าร้าน", False, config, _sheets_request)
+        silent_1 = handle_intake(test_user, "ขนาด 100 x 50 ซม. จำนวน 1 ชิ้น", False, config, _sheets_request)
+        silent_2 = handle_intake(test_user, "ติดตั้งที่ภูเก็ต ต้องการใช้ 31/12/2026", False, config, _sheets_request)
+        review = handle_intake(test_user, "ครบ", False, config, _sheets_request)
+        saved = handle_intake(test_user, "ยืนยัน", False, config, _sheets_request)
         base = "https://sheets.googleapis.com/v4/spreadsheets/" + GOOGLE_SHEET_ID + "/values/"
         jobs_tab = requests.utils.quote("'" + config["jobs_tab"] + "'!A:J", safe="")
         crm_tab = requests.utils.quote("'" + config["crm_tab"] + "'!A:G", safe="")
         jobs = _sheets_request("GET", base + jobs_tab).json().get("values", [])
         crm = _sheets_request("GET", base + crm_tab).json().get("values", [])
-        jobs_ok = any(len(row) > 2 and row[2] == "ลูกค้าทดสอบ WM" for row in jobs[1:])
-        crm_ok = any(len(row) > 0 and row[0] == "ลูกค้าทดสอบ WM" for row in crm[1:])
+        jobs_ok = any(len(row) > 2 and row[2] == config["customer_name"] and "100 x 50 ซม." in row[3] for row in jobs[1:])
+        crm_ok = any(len(row) > 0 and row[0] == config["customer_name"] and "ภูเก็ต" in row[2] for row in crm[1:])
+        silent_ok = silent_1 is None and silent_2 is None
+        ok = bool(first and "พิมพ์คำว่า" in first and silent_ok and review and "ป้ายหน้าร้าน" in review and saved and jobs_ok and crm_ok)
         return {
-            "ok": bool(final_reply and jobs_ok and crm_ok),
-            "flow_steps": len(replies),
+            "ok": ok,
+            "first_reply_prompts_customer": bool(first and "พิมพ์คำว่า" in first),
+            "waits_silently_until_complete": silent_ok,
+            "summary_after_complete": bool(review and "ป้ายหน้าร้าน" in review),
             "jobs_tab_write_verified": jobs_ok,
             "crm_tab_write_verified": crm_ok,
-            "final_reply": final_reply,
+            "saved_reply": saved,
             "production_line_webhook_changed": False,
-        }, 200 if jobs_ok and crm_ok else 500
+        }, 200 if ok else 500
     except Exception:
-        app.logger.exception("Staging intake acceptance test failed")
+        app.logger.exception("Staging free-form intake acceptance test failed")
         return {"ok": False, "error": "Acceptance test failed; inspect staging logs"}, 500
+
+
 
 
 if __name__ == "__main__":
