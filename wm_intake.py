@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import threading
 import requests
+import re
 
 _states = {}
 _lock = threading.RLock()
@@ -35,6 +36,27 @@ def _append(sheets_request, spreadsheet_id, tab, col_end, row):
     sheets_request("POST", _url(spreadsheet_id, tab, f"A:{col_end}") + ":append",
                    params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
                    json={"majorDimension": "ROWS", "values": [row]})
+
+_INTAKE_KEYWORDS = (
+    "ขอราคา", "สอบถามราคา", "ประเมินราคา", "เท่าไหร่", "ราคา", "quotation", "quote",
+    "สนใจทำ", "สนใจสั่ง", "สั่งทำ", "สั่งผลิต", "รับทำ", "ผลิต", "ออกแบบ",
+    "ทำป้าย", "ป้าย", "เมนู", "สติกเกอร์", "สติ๊กเกอร์", "ไวนิล", "นามบัตร",
+    "โลโก้", "ติดตั้ง", "พิมพ์", "กล่องไฟ", "ป้ายไฟ", "หน้าร้าน", "banner",
+    "แบนเนอร์", "ฉลาก", "บรรจุภัณฑ์", "งานพิมพ์", "ทำร้าน", "รีโนเวท"
+)
+_NON_INTAKE_EXACT = {"สวัสดี", "สวัสดีค่ะ", "สวัสดีครับ", "หวัดดี", "ขอบคุณ", "ขอบคุณค่ะ", "ขอบคุณครับ"}
+
+def is_intake_request(user_id, text, image_received=False, source="LINE Official Account"):
+    """Start structured brief collection only for likely WM Design work/quote inquiries."""
+    key = (source, user_id)
+    with _lock:
+        if key in _states:
+            return True
+    normalized = re.sub(r"\\s+", " ", (text or "").strip().casefold())
+    if not normalized or normalized in _NON_INTAKE_EXACT:
+        return False
+    return any(term.casefold() in normalized for term in _INTAKE_KEYWORDS)
+
 
 def handle_intake(user_id, text, image_received, config, sheets_request):
     """Collect arbitrary messages silently until 'ครบ', then review and confirm."""
