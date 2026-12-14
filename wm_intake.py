@@ -34,6 +34,20 @@ def _url(spreadsheet_id, tab, a1):
     return f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{encoded}"
 
 
+def _ensure_tab(sheets_request, spreadsheet_id, tab, headers):
+    base = "https://sheets.googleapis.com/v4/spreadsheets/" + spreadsheet_id
+    meta = sheets_request("GET", base, params={"fields": "sheets.properties.title"}).json()
+    titles = {s.get("properties", {}).get("title") for s in meta.get("sheets", [])}
+    if tab not in titles:
+        sheets_request("POST", base + ":batchUpdate", json={"requests": [{"addSheet": {"properties": {"title": tab}}}]})
+    current = sheets_request("GET", _url(spreadsheet_id, tab, "A1:Z1")).json().get("values", [])
+    if not current or not any(str(v).strip() for v in current[0]):
+        end_col = chr(64 + len(headers))
+        sheets_request("PUT", _url(spreadsheet_id, tab, "A1:" + end_col + "1"), params={"valueInputOption": "RAW"}, json={"values": [headers]})
+    elif current[0] != headers:
+        raise RuntimeError("Header schema mismatch for " + tab)
+
+
 def _append(sheets_request, spreadsheet_id, tab, col_end, row):
     sheets_request(
         "POST", _url(spreadsheet_id, tab, f"A:{col_end}") + ":append",
@@ -72,6 +86,8 @@ def handle_intake(user_id, text, image_received, config, sheets_request):
             try:
                 jobs_id = config.get("jobs_sheet_id", "")
                 crm_id = config.get("crm_sheet_id", "")
+                jobs_tab = config.get("jobs_tab", "รายการงานและกำไร")
+                crm_tab = config.get("crm_tab", "ประวัติรวม")
                 if not jobs_id or not crm_id:
                     raise RuntimeError("Staging jobs/CRM sheet IDs are not configured")
                 now = datetime.now(timezone.utc).astimezone().isoformat(timespec="minutes")
@@ -84,15 +100,12 @@ def handle_intake(user_id, text, image_received, config, sheets_request):
                 customer = data["customer_name"]
                 # The job tracker schema shown by the owner: status, date, customer,
                 # work details, total, paid, withholding, balance, cost, net profit.
-                _append(sheets_request, jobs_id, "รายการงานและกำไร", "J", [
-                    "WAITING", now, customer, detail, "", "", "", "", "", ""
-                ])
-                # Customer-history schema shown by the owner: customer/reference,
-                # date, work details, amount, status/type, files, source.
-                _append(sheets_request, crm_id, "ประวัติรวม", "G", [
-                    customer, now, detail, "", "รอตรวจสอบราคา", data.get("reference", ""),
-                    config.get("source", "LINE Official Account")
-                ])
+                jobs_headers = ["สถานะ", "วันที่", "ลูกค้า", "รายละเอียดงาน", "ยอดรวม", "ชำระแล้ว", "หัก 3%", "ยอดค้าง", "ต้นทุนรวม", "กำไรสุทธิ"]
+                crm_headers = ["ลูกค้า / ข้อความอ้างอิง", "วันที่", "รายละเอียดงาน / รายการ", "ยอด (บาท)", "สถานะ / ประเภท", "ไฟล์และแท็บ", "แหล่งต้นทาง"]
+                _ensure_tab(sheets_request, jobs_id, jobs_tab, jobs_headers)
+                _ensure_tab(sheets_request, crm_id, crm_tab, crm_headers)
+                _append(sheets_request, jobs_id, jobs_tab, "J", ["WAITING", now, customer, detail, "", "", "", "", "", ""])
+                _append(sheets_request, crm_id, crm_tab, "G", [customer, now, detail, "", "รอตรวจสอบราคา", data.get("reference", ""), config.get("source", "LINE Official Account")])
                 state["confirmed"] = True
                 return (
                     "รับบรีฟเรียบร้อยแล้วค่ะ ✅\n"
