@@ -119,11 +119,14 @@ def handle_intake(user_id, text, image_received, config, sheets_request):
             customer = config.get("customer_name") or "ลูกค้า LINE (รอระบุชื่อ)"
             jobs_headers = ["สถานะ", "วันที่", "ลูกค้า", "รายละเอียดงาน", "ยอดรวม", "ชำระแล้ว", "หัก 3%", "ยอดค้าง", "ต้นทุนรวม", "กำไรสุทธิ"]
             crm_headers = ["ลูกค้า / ข้อความอ้างอิง", "วันที่", "รายละเอียดงาน / รายการ", "ยอด (บาท)", "สถานะ / ประเภท", "ไฟล์และแท็บ", "แหล่งต้นทาง"]
-            _ensure_tab(sheets_request, jobs_id, config.get("jobs_tab", "รายการงานและกำไร"), jobs_headers)
-            _ensure_tab(sheets_request, crm_id, config.get("crm_tab", "ประวัติรวม"), crm_headers)
-            _append(sheets_request, jobs_id, config.get("jobs_tab", "รายการงานและกำไร"), "J",
+            # Keep legacy accounting/history tabs untouched; use dedicated bot tabs with a stable schema.
+            jobs_tab = config.get("jobs_tab", "WM_BOT_INTAKE")
+            crm_tab = config.get("crm_tab", "WM_BOT_CUSTOMERS")
+            _ensure_tab(sheets_request, jobs_id, jobs_tab, jobs_headers)
+            _ensure_tab(sheets_request, crm_id, crm_tab, crm_headers)
+            _append(sheets_request, jobs_id, jobs_tab, "J",
                     ["WAITING", now, customer, detail, "", "", "", "", "", ""])
-            _append(sheets_request, crm_id, config.get("crm_tab", "ประวัติรวม"), "G",
+            _append(sheets_request, crm_id, crm_tab, "G",
                     [customer, now, detail, "", "รอตรวจสอบข้อมูล", "ไฟล์แนบใน LINE (โปรดตรวจสอบในแชต)", config.get("source", "LINE Official Account")])
             state["saved"] = True
             state["phase"] = "saved"
