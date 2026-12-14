@@ -19,6 +19,7 @@ from google.auth.transport.requests import Request as GoogleAuthRequest
 from promo_campaign import build_monthly_artwork_png, decrypt_recipient_id, encrypt_recipient_id
 from facebook_daily import register_facebook_daily_routes
 from task_management import TaskManager
+from wm_intake import handle_intake, is_intake_request
 
 # Secrets are intentionally read ONLY from Render Environment Variables.
 LINE_ACCESS_TOKEN = os.environ.get("LINE_ACCESS_TOKEN", "").strip()
@@ -27,6 +28,10 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GOOGLE_SHEET_ID = os.environ.get("GOOGLE_SHEET_ID", "").strip()
 GOOGLE_SHEET_TAB = os.environ.get("GOOGLE_SHEET_TAB", "LINE_Leads").strip() or "LINE_Leads"
 GOOGLE_SERVICE_ACCOUNT_JSON = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+WM_JOBS_SHEET_ID = os.environ.get("WM_JOBS_SHEET_ID", "").strip()
+WM_CRM_SHEET_ID = os.environ.get("WM_CRM_SHEET_ID", "").strip()
+WM_LEDGER_SHEET_ID = os.environ.get("WM_LEDGER_SHEET_ID", "").strip()
+WM_DOCS_SHEET_ID = os.environ.get("WM_DOCS_SHEET_ID", "").strip()
 CUSTOMER_ID_HASH_SALT = os.environ.get("CUSTOMER_ID_HASH_SALT", "").strip()
 ADMIN_LINE_USER_ID = os.environ.get("ADMIN_LINE_USER_ID", "")
 META_VERIFY_TOKEN = os.environ.get("META_VERIFY_TOKEN", "").strip()
@@ -630,6 +635,18 @@ def process_and_send_reply(user_id):
     if not combined_msg and image_data:
         combined_msg = "[คุณลูกค้าส่งรูปภาพตัวอย่างงานเข้ามา]"
     reply_text = handle_promo_subscription_command(user_id, combined_msg)
+    if reply_text is None and is_intake_request(user_id, combined_msg, bool(image_data)):
+        try:
+            reply_text = handle_intake(user_id, combined_msg, bool(image_data), {
+                "source": "LINE Official Account",
+                "jobs_sheet_id": WM_JOBS_SHEET_ID,
+                "crm_sheet_id": WM_CRM_SHEET_ID,
+                "jobs_tab": os.environ.get("WM_JOBS_TAB", "รายการงานและกำไร"),
+                "crm_tab": os.environ.get("WM_CRM_TAB", "ประวัติรวม"),
+            }, _sheets_request)
+        except Exception:
+            app.logger.exception("Structured WM intake failed")
+            reply_text = "ระบบรับบรีฟขัดข้องชั่วคราวค่ะ แอดมินจะช่วยรับรายละเอียดแทนนะคะ"
     if reply_text is None:
         reply_text = ask_wm_design_multimodal(user_id, combined_msg, image_data)
 
