@@ -901,7 +901,46 @@ def callback():
         return "Bad Request", 400
 
     for event in body.get("events", []):
-        if event.get("type") != "message":
+        event_type = event.get("type")
+
+        # Welcome new LINE friends immediately; do not create a lead or write to Sheets
+        # until the customer sends a message and the approved data routing is configured.
+        if event_type == "follow":
+            source = event.get("source", {})
+            user_id = source.get("userId")
+            reply_token = event.get("replyToken")
+            event_id = str(event.get("webhookEventId") or
+                           f"follow:{user_id}:{event.get('timestamp', '')}")
+            if not user_id or not reply_token or not _claim_contact_event(f"line:{event_id}"):
+                continue
+            welcome_text = (
+                "สวัสดีค่ะ ยินดีต้อนรับสู่ WM Design - Work Design by Me Phuket 😊\\n"
+                "น้อง WM พร้อมรับเรื่องออกแบบ ผลิตป้าย สติกเกอร์ เมนูอาหาร "
+                "และสื่อโฆษณาค่ะ\\n\\n"
+                "เริ่มต้นได้โดยพิมพ์หัวข้อที่ต้องการ เช่น\\n"
+                "• ขอราคา / ประเมินราคา\\n"
+                "• ออกแบบป้าย / ผลิตป้าย\\n"
+                "• เมนูอาหาร / สติกเกอร์ / งานพิมพ์\\n"
+                "• ติดตามงาน\\n"
+                "หรือส่งรูปตัวอย่างพร้อมรายละเอียด ขนาด จำนวน และสถานที่ติดตั้งได้เลยค่ะ\\n\\n"
+                "แอดมินจะตรวจสอบรายละเอียดและยืนยันราคา วัสดุ และกำหนดส่งก่อนเริ่มงานค่ะ"
+            )
+            try:
+                response = requests.post(
+                    "https://api.line.me/v2/bot/message/reply",
+                    headers={
+                        "Authorization": f"Bearer {LINE_ACCESS_TOKEN}",
+                        "Content-Type": "application/json"
+                    },
+                    json={"replyToken": reply_token, "messages": [{"type": "text", "text": welcome_text}]},
+                    timeout=15
+                )
+                response.raise_for_status()
+            except requests.RequestException:
+                app.logger.exception("LINE follow welcome reply failed")
+            continue
+
+        if event_type != "message":
             continue
         message = event.get("message", {})
         source = event.get("source", {})
