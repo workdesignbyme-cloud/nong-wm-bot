@@ -1049,6 +1049,43 @@ def callback():
     return "OK", 200
 
 
+
+
+@app.get("/staging-sheets-test")
+def staging_sheets_test():
+    """One-shot authenticated read/write check for the dedicated BOT_TEST tab."""
+    token = os.environ.get("WM_STAGING_TEST_TOKEN", "")
+    supplied = request.args.get("token", "")
+    if not token or not hmac.compare_digest(token, supplied):
+        return {"ok": False, "error": "unauthorized"}, 401
+    try:
+        if not GOOGLE_SHEET_ID:
+            raise RuntimeError("GOOGLE_SHEET_ID is not configured")
+        base = f"https://sheets.googleapis.com/v4/spreadsheets/{GOOGLE_SHEET_ID}"
+        metadata = _sheets_request("GET", base, params={"fields": "sheets.properties.title"}).json()
+        titles = {s.get("properties", {}).get("title") for s in metadata.get("sheets", [])}
+        tab = "BOT_TEST"
+        if tab not in titles:
+            raise RuntimeError("BOT_TEST tab not found; refusing to create or write elsewhere")
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        marker = "WM_STAGING_CONNECTION_TEST"
+        _sheets_request(
+            "POST", f"{base}/values/{requests.utils.quote(chr(39) + tab + chr(39) + '!A:B', safe='')}:append",
+            params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
+            json={"majorDimension": "ROWS", "values": [[marker, stamp]]},
+        )
+        values = _sheets_request(
+            "GET", f"{base}/values/{requests.utils.quote(chr(39) + tab + chr(39) + '!A:B', safe='')}"
+        ).json().get("values", [])
+        verified = any(len(row) >= 2 and row[0] == marker and row[1] == stamp for row in values)
+        if not verified:
+            raise RuntimeError("Write completed but read-back verification did not find the test row")
+        return {"ok": True, "spreadsheet": "test spreadsheet", "tab": tab,
+                "write_verified": True, "test_row": marker, "timestamp_utc": stamp}, 200
+    except Exception:
+        app.logger.exception("Staging Google Sheets connectivity test failed")
+        return {"ok": False, "error": "Google Sheets test failed; inspect staging app logs"}, 500
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
 
