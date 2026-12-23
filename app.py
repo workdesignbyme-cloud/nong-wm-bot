@@ -20,6 +20,7 @@ from promo_campaign import build_monthly_artwork_png, decrypt_recipient_id, encr
 from facebook_daily import register_facebook_daily_routes
 from task_management import TaskManager
 from wm_intake import handle_intake, is_intake_request
+from wm_payment import PaymentFlow
 
 # Secrets are intentionally read ONLY from Render Environment Variables.
 LINE_ACCESS_TOKEN = os.environ.get("LINE_ACCESS_TOKEN", "").strip()
@@ -51,6 +52,13 @@ PORT = int(os.environ.get("PORT", "5005"))
 
 app = Flask(__name__)
 app.logger.setLevel(logging.INFO)
+payment_flow = PaymentFlow(
+    url=os.environ.get("WM_AUTOPAY_URL", ""),
+    secret=os.environ.get("WM_AUTOPAY_SECRET", ""),
+    gemini_key=GEMINI_API_KEY, admin_id=ADMIN_LINE_USER_ID,
+    line_token=LINE_ACCESS_TOKEN, public_url=PUBLIC_BASE_URL,
+)
+payment_flow.register_routes(app)
 
 PORTFOLIO_URL = "https://www.facebook.com/workdesignbymephuketV2"
 META_BUSINESS_INBOX_URL = "https://business.facebook.com/latest/inbox/all"
@@ -634,7 +642,9 @@ def process_and_send_reply(user_id):
     image_data = next((m.get("img") for m in messages if m.get("img")), None)
     if not combined_msg and image_data:
         combined_msg = "[คุณลูกค้าส่งรูปภาพตัวอย่างงานเข้ามา]"
-    reply_text = handle_promo_subscription_command(user_id, combined_msg)
+    reply_text = payment_flow.handle(user_id, combined_msg, image_data)
+    if reply_text is None:
+        reply_text = handle_promo_subscription_command(user_id, combined_msg)
     if reply_text is None and is_intake_request(user_id, combined_msg, bool(image_data)):
         try:
             reply_text = handle_intake(user_id, combined_msg, bool(image_data), {
@@ -994,7 +1004,7 @@ def callback():
             image_b64 = _download_line_image(message.get("id", ""))
         elif message_type == "text":
             text = message.get("text", "")
-            if user_id == ADMIN_LINE_USER_ID and text.strip():
+            if user_id == ADMIN_LINE_USER_ID and text.strip() and not (payment_flow.enabled and (text.strip() in ("งานค้างทั้งหมด","สรุปงานค้าง","เงินค้าง","สลิปรอตรวจ") or text.strip().startswith(("รับสลิป ","ตรวจสลิป ","ยืนยันสลิป ","ข้อมูลสลิป ","ส่งใบเสร็จซ้ำ ")))):
                 try:
                     task_reply = task_manager.handle_command(text, actor="LINE admin")
                 except Exception:
@@ -1070,4 +1080,5 @@ def callback():
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
+
 
