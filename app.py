@@ -20,6 +20,8 @@ from promo_campaign import build_monthly_artwork_png, decrypt_recipient_id, encr
 from facebook_daily import register_facebook_daily_routes
 from task_management import TaskManager
 from wm_intake import handle_intake, is_intake_request
+from wm_tracking import TrackingService, is_admin_command
+from wm_tracking_card import make_line_message
 
 # Secrets are intentionally read ONLY from Render Environment Variables.
 LINE_ACCESS_TOKEN = os.environ.get("LINE_ACCESS_TOKEN", "").strip()
@@ -379,6 +381,33 @@ def _sheets_request(method, url, **kwargs):
     response = requests.request(method, url, headers=headers, timeout=20, **kwargs)
     response.raise_for_status()
     return response
+
+
+
+
+# Safe fallback only. Does not configure any reader or introduce any database access.
+tracking_service = TrackingService(enabled=False)
+
+def _send_tracking_reply(source, selection, reply_token, event_key):
+    """Reply only to the signed event's existing replyToken. No public route."""
+    result = (tracking_service.approve(source, selection[1], ADMIN_LINE_USER_ID)
+              if selection[0] == "admin" else tracking_service.resolve(source, selection))
+    if LINE_ACCESS_TOKEN:
+        try:
+            response = requests.post(
+                "https://api.line.me/v2/bot/message/reply",
+                headers={"Authorization": "Bearer " + LINE_ACCESS_TOKEN,
+                         "Content-Type": "application/json"},
+                json={"replyToken": reply_token,
+                       "messages": [make_line_message(result, allow_status=False)]},
+                timeout=10)
+            response.raise_for_status()
+        except requests.RequestException:
+            # No exception argument because it could contain request content.
+            app.logger.warning("Private LINE tracking reply failed")
+    if result.needs_admin and source.get("type") == "user":
+        notify_admin_contact("LINE Official Account", "คำขอติดตามงานที่ต้องตรวจสอบ",
+                             event_key, True, LINE_OA_CHAT_URL)
 
 
 register_facebook_daily_routes(app, _sheets_request, GOOGLE_SHEET_ID)
@@ -1149,7 +1178,7 @@ def callback():
             image_b64 = _download_line_image(message.get("id", ""))
         elif message_type == "text":
             text = message.get("text", "")
-            if user_id == ADMIN_LINE_USER_ID and text.strip():
+            if user_id == ADMIN_LINE_USER_ID and text.strip() and not is_admin_command(text):
                 try:
                     task_reply = task_manager.handle_command(text, actor="LINE admin")
                 except Exception:
@@ -1197,6 +1226,17 @@ def callback():
         contact_event_key = f"line:{event_id}"
         if not _claim_contact_event(contact_event_key):
             continue
+        # Explicit job tracking is intercepted before the dashboard preview,
+        # normal lead handling and AI. The private chat input is never relayed.
+        if message_type == "text":
+            selection = tracking_service.select(source, text)
+            if selection is not None:
+                threading.Thread(
+                    target=_send_tracking_reply,
+                    args=(source, selection, reply_token, contact_event_key),
+                    daemon=True
+                ).start()
+                continue
         if WM_DASHBOARD_RELAY_URL and len(WM_DASHBOARD_RELAY_SECRET) >= 24:
             threading.Thread(
                 target=send_wm_dashboard_notice,
@@ -1225,4 +1265,5 @@ def callback():
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
+
 
