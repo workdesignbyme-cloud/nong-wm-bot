@@ -92,8 +92,137 @@ _CONFIRMATION_OR_PAYMENT_OUTPUT = re.compile(
     r"อนุมัติแล้ว|ชำระแล้ว|ยืนยันแล้ว|ส่งได้|เสร็จแล้ว|ได้รับเงิน|รับชำระ",
     re.IGNORECASE,
 )
+
+# Public estimate catalog. Only the sanitized reference fields supplied by admin
+# are accepted; the original accounting workbook is never read by the bot or AI.
+_PRICE_INTENT = re.compile(
+    r"ราคาเบื้องต้น|ราคาเบื่องต้น|ประเมินราคา|ขอราคา|สอบถามราคา|ราคา|เท่าไหร่|เท่าไร|"
+    r"\b(?:estimate|quote|quotation|price|how much)\b", re.IGNORECASE
+)
+_ESTIMATE_FORBIDDEN = re.compile(
+    r"ต้นทุน|กำไร|ผู้ขาย|ร้านพิมพ์|รายชื่อลูกค้า|ลูกค้าเก่า|เลขบัญชี|ใบเสนอราคาเลข|"
+    r"vendor|supplier|profit|margin|customer|bank|account|cost", re.IGNORECASE
+)
+_ESTIMATE_DETAIL_REPLY = (
+    "ยังไม่พบรายการอ้างอิงที่ตรงกับรายละเอียดนี้ค่ะ 😊 "
+    "ขอประเภทงาน วัสดุ ขนาดพร้อมหน่วย และจำนวนที่ต้องการ เพื่อให้แอดมินตรวจสอบและประเมินราคาให้นะคะ "
+    "ยังไม่ใช่ราคายืนยันค่ะ"
+)
+def _estimate_norm(value):
+    value = str(value or "").casefold().translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789"))
+    value = re.sub(r"[×*]", "x", value)
+    value = re.sub(r"(?<=\d)\s*x\s*(?=\d)", "x", value)
+    value = re.sub(r"เซนติเมตร|เซนต์|centimeters?|(?<=\d)cm\b|\bcm\b", "ซม", value)
+    value = re.sub(r"ตารางเมตร|ตารางม\.?|sq\.?\s*m\.?|m²", "ตรม", value)
+    return re.sub(r"[\s.?!,，。:]+", "", value)
+
+def _safe_catalog_field(value, max_length=160):
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if not value or len(value) > max_length or _ESTIMATE_FORBIDDEN.search(value):
+        return ""
+    if re.search(r"[<>{}\[\]\r\n@]|https?://|[\d๐-๙]{7,}", value, re.I):
+        return ""
+    return value
+
+def _estimate_candidates():
+    raw = os.environ.get("WM_ESTIMATE_CATALOG_JSON", "")
+    if not raw or len(raw) > 100000:
+        return []
+    try:
+        catalog = json.loads(raw)
+        if (not isinstance(catalog, dict) or type(catalog.get("version")) is not int
+                or catalog["version"] != 1 or not isinstance(catalog.get("items"), list)):
+            return []
+        items = []
+        for row in catalog["items"][:500]:
+            if not isinstance(row, dict):
+                continue
+            desc = _safe_catalog_field(row.get("description"), 120)
+            unit = _safe_catalog_field(row.get("unit"), 100)
+            category = _safe_catalog_field(row.get("category"), 40)
+            if not desc or not unit or not category:
+                continue
+            low, high = row.get("low"), row.get("high")
+            if (type(low) not in (int,float) or type(high) not in (int,float)
+                    or not (0 < low <= high <= 10000000)):
+                continue
+            quantity = row.get("quantity")
+            if quantity is not None and (type(quantity) is not int or not 0 < quantity <= 100000):
+                continue
+            size = _safe_catalog_field(row.get("size"), 40) if row.get("size") is not None else ""
+            if row.get("size") is not None and not size:
+                continue
+            aliases = row.get("aliases", [])
+            if not isinstance(aliases, list):
+                continue
+            safe_aliases = {_estimate_norm(desc)}
+            safe_aliases.update(_estimate_norm(alias) for value in aliases[:25]
+                                if (alias := _safe_catalog_field(value, 120)))
+            items.append((desc, category, unit, quantity, size, low, high, safe_aliases))
+        return items
+    except (ValueError, TypeError):
+        return []
+
+def _estimate_price_reply(text, image_received=False):
+    """None means not a price lookup. An empty/unmatched catalog never guesses."""
+    text = str(text or "").strip()
+    if not _PRICE_INTENT.search(text):
+        return None
+    if image_received or _PAYMENT_OR_RECORD.search(text) or _ESTIMATE_FORBIDDEN.search(text):
+        return ADMIN_REVIEW_REPLY
+    # Strict full-message match: strip only known request words/polite endings.
+    query = _PRICE_INTENT.sub("", text)
+    query = re.sub(r"^(?:สวัสดี(?:ค่ะ|ครับ)?\s*)?(?:ช่วย|รบกวน|อยากทราบ|อยากรู้|ขอทราบ|ขอ|สอบถาม)\s*", "", query)
+    query = re.sub(r"(?:นะคะ|หน่อยค่ะ|หน่อยครับ|ค่ะ|คะ|ครับ|please|หน่อย|เบื้องต้น|คร่าว\s*[ๆๆ]?)\s*[?!。]?$", "", query, flags=re.I)
+    query = _estimate_norm(query)
+    matches = []
+    for item in _estimate_candidates():
+        desc, category, unit, quantity, size, low, high, aliases = item
+        ns = _estimate_norm(size)
+        # A source row with a specific size or quantity only matches that exact spec.
+        # No extrapolation, scaling, arithmetic or inference from a different unit.
+        qty_forms = [""]
+        if quantity is not None:
+            n = str(quantity)
+            qty_forms = ["จำนวน"+n, n]
+            # The historical quantity represents pieces, not packages.
+            # Only strong category/unit mappings are accepted.
+            if "นามบัตร" in _estimate_norm(category+" "+desc):
+                qty_forms.extend([n+"ใบ","จำนวน"+n+"ใบ"])
+            if "เมนู" in _estimate_norm(category+" "+desc) and "เล่ม" in unit:
+                qty_forms.extend([n+"เล่ม","จำนวน"+n+"เล่ม"])
+            if _estimate_norm(unit) in {"ชิ้น","ดวง","แผ่น","อัน","ใบ","เล่ม","ตัว"}:
+                qty_forms.extend([n+_estimate_norm(unit),"จำนวน"+n+_estimate_norm(unit)])
+        permitted = set()
+        for alias in aliases:
+            for q in qty_forms:
+                # Require explicit size and quantity, even when alias includes extra specs.
+                for specification in (ns+q,q+ns):
+                    permitted.add(alias+specification)
+                    if ns:
+                        permitted.add(alias+"ขนาด"+specification)
+                if not ns and quantity is None:
+                    permitted.add(alias+"ต่อ"+_estimate_norm(unit))
+                    permitted.add(alias+_estimate_norm(unit))
+        if query in permitted:
+            matches.append(item)
+    if len(matches) != 1:
+        return _ESTIMATE_DETAIL_REPLY
+    desc, category, unit, qty, size, low, high, _aliases = matches[0]
+    def baht(amount):
+        return f"{amount:,.2f}".rstrip("0").rstrip(".")
+    range_text = baht(low) if low == high else baht(low) + "–" + baht(high)
+    spec = (f" | ขนาด {size}" if size else "") + (f" | จำนวน {qty} ตามรายการอ้างอิง" if qty else "")
+    price_unit = " " + unit if unit.startswith("ต่อ") else "/" + unit
+    return (f"ราคาอ้างอิงเบื้องต้น: {desc}{spec}\n"
+            f"ประมาณ {range_text} บาท{price_unit}\n"
+            "อ้างอิงงานเดิม ไม่ใช่ใบเสนอราคาหรือราคายืนยัน "
+            "ยังต้องให้แอดมินตรวจสอบวัสดุ ขนาด จำนวน ค่าติดตั้ง และยืนยันราคาก่อนค่ะ")
+
 def _needs_admin(text, image_received=False):
-    return bool(image_received or _PAYMENT_OR_RECORD.search(text or "") or _WORK_OR_APPROVAL.search(text or ""))
+    return bool(image_received or _PAYMENT_OR_RECORD.search(text or "") or _WORK_OR_APPROVAL.search(text or "") or _ESTIMATE_FORBIDDEN.search(text or ""))
 
 def _remember_admin_review(user_id):
     # Record a generic context marker, never a bank/slip or other customer detail.
@@ -170,6 +299,10 @@ def get_clean_history(user_id):
 
 
 def ask_wm_design_multimodal(user_id, combined_text, image_data=None):
+    estimate = _estimate_price_reply(combined_text, bool(image_data))
+    if estimate is not None:
+        _remember_admin_review(user_id)
+        return estimate
     if _needs_admin(combined_text, bool(image_data)):
         _remember_admin_review(user_id)
         return ADMIN_REVIEW_REPLY
@@ -644,6 +777,10 @@ def process_and_send_reply(user_id):
     if not combined_msg and image_data:
         combined_msg = "[คุณลูกค้าส่งรูปภาพตัวอย่างงานเข้ามา]"
     reply_text = handle_promo_subscription_command(user_id, combined_msg)
+    if reply_text is None:
+        reply_text = _estimate_price_reply(combined_msg, bool(image_data))
+        if reply_text is not None:
+            _remember_admin_review(user_id)
     # Money, status and other records bypass intake; admin gets existing contact alert.
     if reply_text is None and _PAYMENT_OR_RECORD.search(combined_msg or ""):
         _remember_admin_review(user_id)
