@@ -140,7 +140,7 @@ def _estimate_candidates():
             if not isinstance(row, dict):
                 continue
             desc = _safe_catalog_field(row.get("description"), 120)
-            unit = _safe_catalog_field(row.get("unit"), 24)
+            unit = _safe_catalog_field(row.get("unit"), 100)
             category = _safe_catalog_field(row.get("category"), 40)
             if not desc or not unit or not category:
                 continue
@@ -191,6 +191,8 @@ def _estimate_price_reply(text, image_received=False):
             # Only strong category/unit mappings are accepted.
             if "นามบัตร" in _estimate_norm(category+" "+desc):
                 qty_forms.extend([n+"ใบ","จำนวน"+n+"ใบ"])
+            if "เมนู" in _estimate_norm(category+" "+desc) and "เล่ม" in unit:
+                qty_forms.extend([n+"เล่ม","จำนวน"+n+"เล่ม"])
             if _estimate_norm(unit) in {"ชิ้น","ดวง","แผ่น","อัน","ใบ","เล่ม","ตัว"}:
                 qty_forms.extend([n+_estimate_norm(unit),"จำนวน"+n+_estimate_norm(unit)])
         permitted = set()
@@ -213,8 +215,9 @@ def _estimate_price_reply(text, image_received=False):
         return f"{amount:,.2f}".rstrip("0").rstrip(".")
     range_text = baht(low) if low == high else baht(low) + "–" + baht(high)
     spec = (f" | ขนาด {size}" if size else "") + (f" | จำนวน {qty} ตามรายการอ้างอิง" if qty else "")
+    price_unit = " " + unit if unit.startswith("ต่อ") else "/" + unit
     return (f"ราคาอ้างอิงเบื้องต้น: {desc}{spec}\n"
-            f"ประมาณ {range_text} บาท/{unit}\n"
+            f"ประมาณ {range_text} บาท{price_unit}\n"
             "อ้างอิงงานเดิม ไม่ใช่ใบเสนอราคาหรือราคายืนยัน "
             "ยังต้องให้แอดมินตรวจสอบวัสดุ ขนาด จำนวน ค่าติดตั้ง และยืนยันราคาก่อนค่ะ")
 
@@ -1263,6 +1266,10 @@ def staging_status():
         "ok": True,
         "service": "nong-wm-bot-staging",
         "intake_module_loaded": callable(handle_intake) and callable(is_intake_request),
+        "estimate_reference_items": len(_estimate_candidates()),
+        "estimate_exact_sample_match": _estimate_price_reply("ขอราคาสติกเกอร์ขาว UV ไดคัท") not in (None, ADMIN_REVIEW_REPLY, _ESTIMATE_DETAIL_REPLY),
+        "estimate_unknown_fails_closed": _estimate_price_reply("ขอราคา ZZUnknownSample 99999") == _ESTIMATE_DETAIL_REPLY,
+        "estimate_payment_fails_closed": _estimate_price_reply("ขอราคาและเลขบัญชี") == ADMIN_REVIEW_REPLY,
         "google_service_account_configured": bool(GOOGLE_SERVICE_ACCOUNT_JSON),
         "test_spreadsheet_configured": bool(GOOGLE_SHEET_ID),
         "jobs_sheet_configured": bool(WM_JOBS_SHEET_ID),
