@@ -22,6 +22,7 @@ from task_management import TaskManager
 from wm_intake import handle_intake, is_intake_request
 from wm_tracking import TrackingService, is_admin_command
 from wm_tracking_card import make_line_message
+from wm_payment_preview import is_preview_command, payment_preview
 
 # Secrets are intentionally read ONLY from Render Environment Variables.
 LINE_ACCESS_TOKEN = os.environ.get("LINE_ACCESS_TOKEN", "").strip()
@@ -1114,7 +1115,8 @@ def health():
 def callback():
     raw_body = request.get_data(cache=False)
     signature = request.headers.get("X-Line-Signature", "")
-    if not verify_line_signature(raw_body, signature):
+    signature_verified = verify_line_signature(raw_body, signature)
+    if not signature_verified:
         app.logger.warning("Rejected LINE webhook: invalid signature or missing channel secret")
         return "Unauthorized", 401
     try:
@@ -1178,6 +1180,28 @@ def callback():
             image_b64 = _download_line_image(message.get("id", ""))
         elif message_type == "text":
             text = message.get("text", "")
+            # Consume this exact command before any task, relay, contact alert, log or AI.
+            # Only the verified private admin chat can receive the arithmetic preview.
+            if is_preview_command(text):
+                preview = payment_preview(
+                    text, signature_verified=signature_verified,
+                    source_type=source.get("type"), user_id=user_id, admin_id=ADMIN_LINE_USER_ID
+                )
+                if preview is not None and LINE_ACCESS_TOKEN:
+                    try:
+                        requests.post(
+                            "https://api.line.me/v2/bot/message/reply",
+                            headers={
+                                "Authorization": f"Bearer {LINE_ACCESS_TOKEN}",
+                                "Content-Type": "application/json"
+                            },
+                            json={"replyToken": reply_token, "messages": [{"type": "text", "text": preview}]},
+                            timeout=15
+                        ).raise_for_status()
+                    except requests.RequestException:
+                        # Do not log financial command text, REF, reply token or request errors.
+                        app.logger.warning("Private payment preview reply failed")
+                continue
             if user_id == ADMIN_LINE_USER_ID and text.strip() and not is_admin_command(text):
                 try:
                     task_reply = task_manager.handle_command(text, actor="LINE admin")
