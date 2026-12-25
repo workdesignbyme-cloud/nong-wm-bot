@@ -1,0 +1,312 @@
+"""Self-serve WM job status inside the signed, private LINE webhook only.
+
+This module does not read accounting sheets or identify a customer by phone alone.
+The source is a private, admin-approved WM tracking read model. No network access,
+storage writes, raw identifiers, or customer-facing API endpoints here.
+"""
+import base64
+import hashlib
+import hmac
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone, timedelta
+
+HEADER = ("business", "tracking_id", "line_key", "phone_key", "display_name",
+          "production_status", "approval", "approved_at_utc", "valid_until_utc")
+APPROVED = "APPROVED"
+MAX_ROWS = 1000
+MAX_VALIDITY = timedelta(days=31)
+# Production only; deliberately do not interpret CLOSED/WAITING/payment labels.
+ALLOWED_STATUS = frozenset((
+    "รอแอดมินตรวจสอบ", "รอออกแบบ", "กำลังออกแบบ", "รออนุมัติแบบ",
+    "รอผลิต", "กำลังผลิต", "รอติดตั้ง", "กำลังติดตั้ง",
+    "พร้อมรับงาน", "จัดส่งแล้ว", "ติดตั้งเสร็จแล้ว", "เสร็จแล้ว",
+))
+PROMPT = ("เช็คสถานะงาน WM Design ได้ค่ะ 🔎\n"
+          "พิมพ์เบอร์โทรที่แจ้งไว้กับแอดมิน เช่น ติดตามงาน 08XXXXXXXX\n"
+          "ครั้งแรกแอดมินจะตรวจสอบและผูกบัญชี LINE กับงานของคุณก่อนนะคะ")
+FALLBACK_PROMPT = ("ติดตามงาน WM Design ได้ค่ะ 🔎\n"
+                   "ส่งเบอร์โทรที่เคยแจ้งไว้กับ WM และเลขอ้างอิงงาน (ถ้ามี) ในแชตส่วนตัวนี้นะคะ\n"
+                   "แอดมินจะตรวจสอบเจ้าของงานและแจ้งสถานะให้ค่ะ ยังไม่เปิดค้นหาอัตโนมัติ")
+HANDOFF = ("ยังไม่สามารถยืนยันข้อมูลติดตามงานได้ค่ะ "
+           "แอดมินจะช่วยตรวจสอบผ่านแชตส่วนตัวนี้นะคะ")
+PRIVATE_ONLY = "เพื่อความเป็นส่วนตัว โปรดใช้เมนูติดตามงานในแชต LINE ส่วนตัวกับ WM Design นะคะ"
+CANCEL = "ยกเลิกการตรวจสอบสถานะงานแล้วค่ะ"
+ADMIN_DENIED = "ไม่สามารถใช้คำสั่งจัดเตรียมทะเบียนติดตามงานได้ค่ะ"
+ADMIN_FORMAT = ("รูปแบบ: WM TRACK APPROVE รหัส T-... | ชื่อแสดงของลูกค้า | สถานะผลิตจริง\n"
+                "ต้องตรวจเจ้าของงานและเลขอ้างอิง WM จากหลักฐานเดิมก่อนทุกครั้ง")
+_ADMIN_PREFIX = re.compile(r"^WM\s+TRACK\s+APPROVE(?:\s|$)", re.I)
+_ADMIN_CODE = re.compile(r"^T-[A-Z2-7]{16}$", re.ASCII)
+def is_admin_command(text):
+    return isinstance(text, str) and bool(_ADMIN_PREFIX.match(text.strip()))
+
+_COMMAND = re.compile(r"^(?:ขอ)?(?:ติดตาม(?:สถานะ)?งาน|เช[็ค็ก]+สถานะงาน)(?:\s+(.*))?$", re.I)
+_PHONE = re.compile(r"^(?:0[1-9]\d{7,8}|\+?66[1-9]\d{7,8})$", re.ASCII)
+_UID = re.compile(r"^U[0-9a-f]{32}$", re.ASCII)
+_DIGEST = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_TRACK = re.compile(r"^WM-[A-Z2-7]{20}$", re.ASCII)
+_THAI_NUM = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+
+@dataclass(frozen=True)
+class Reply:
+    text: str
+    needs_admin: bool = False
+    card_kind: str = ""
+    display_name: str = ""
+    statuses: tuple = ()
+
+def normalize_phone(value):
+    if not isinstance(value, str) or len(value) > 36:
+        return None
+    # Only remove ordinary phone formatting; never extract a number from prose.
+    value = re.sub(r"[ ()-]", "", value.strip().translate(_THAI_NUM))
+    if not _PHONE.fullmatch(value):
+        return None
+    return "66" + value[1:] if value.startswith("0") else value.lstrip("+")
+
+def identity_keys(secret, line_user_id, phone):
+    """Admin-side provisioning and customer lookup use identical normalization."""
+    if not isinstance(secret, str) or len(secret) < 32 or not _UID.fullmatch(str(line_user_id)):
+        raise ValueError("Invalid tracking configuration or identity")
+    phone = normalize_phone(phone)
+    if not phone:
+        raise ValueError("Invalid phone")
+    def digest(domain, value):
+        return hmac.new(secret.encode(), (domain + ":" + value).encode(), hashlib.sha256).hexdigest()
+    return digest("WM-tracking-line-v1", line_user_id), digest("WM-tracking-phone-v1", phone)
+
+def _utc(value):
+    if not isinstance(value, str) or not value.endswith("Z"): return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+def _safe_name(value):
+    # Admin enters display name only. No links, phone, amount, account, slash-coded
+    # identifiers, control characters or free-text instructions are ever returned.
+    if not isinstance(value, str) or not 1 <= len(value) <= 80 or value.strip() != value:
+        return False
+    if not all(c.isalpha() or c.isdigit() or c in " .'-()" or
+               "\u0e30" <= c <= "\u0e4e" for c in value):
+        return False
+    if re.search(r"\d{4,}|บาท|ต้นทุน|กำไร|บัญชี|ยอดค้าง|MEMOIR|เมมวาร์", value, re.I):
+        return False
+    return any(c.isalpha() for c in value)
+
+def find_approved_jobs(rows, line_key, phone_key, now):
+    """Return only the display name + allowlisted statuses for bound, approved jobs.
+
+    Fail closed on schema drift, over-capacity, duplicate IDs, ambiguity or stale
+    approvals. The store must be private and WM-only; nothing else is read.
+    """
+    if not isinstance(rows, list) or not rows or len(rows) > MAX_ROWS + 1:
+        return None
+    if not isinstance(rows[0], (tuple, list)) or tuple(rows[0]) != HEADER:
+        return None
+    if not _DIGEST.fullmatch(line_key) or not _DIGEST.fullmatch(phone_key):
+        return None
+    seen_ids, matches = set(), []
+    for row in rows[1:]:
+        if not isinstance(row, (list, tuple)):
+            return None
+        if not any(str(v).strip() for v in row): continue
+        if len(row) != len(HEADER) or not all(isinstance(v, str) for v in row):
+            return None
+        business, jobid, rowline, rowphone, name, status, approval, approved, expires = row
+        if business != "WM" or not _TRACK.fullmatch(jobid) or jobid in seen_ids:
+            return None
+        seen_ids.add(jobid)
+        if not _DIGEST.fullmatch(rowline) or not _DIGEST.fullmatch(rowphone):
+            return None
+        line_ok = hmac.compare_digest(line_key, rowline)
+        phone_ok = hmac.compare_digest(phone_key, rowphone)
+        if not (line_ok and phone_ok): continue
+        start, end = _utc(approved), _utc(expires)
+        if (approval != APPROVED or not start or not end or
+            not start <= now < end or end - start > MAX_VALIDITY or
+            status not in ALLOWED_STATUS or not _safe_name(name)):
+            # If even one of this customer's rows is unverified, do not disclose it.
+            # Approved siblings still aren't exposed to avoid ambiguous identity records.
+            return None
+        matches.append((name, status))
+    if not matches or len({name for name, _ in matches}) != 1:
+        return None
+    if len(matches) > 10:
+        return None
+    return matches[0][0], [status for _, status in matches]
+
+class TrackingService:
+    """Bounded in-process sessions and rate limiter; default-disabled read path."""
+    def __init__(self, enabled=False, secret="", read_rows=None, *, monotonic=time.monotonic,
+                 now=lambda: datetime.now(timezone.utc)):
+        self.enabled = enabled is True and isinstance(secret, str) and len(secret) >= 32 and callable(read_rows)
+        self.secret = secret if self.enabled else ""
+        self.salt = secrets.token_bytes(32)  # ephemeral key, no raw IDs in state
+        self.read_rows = read_rows
+        self.clock, self.now = monotonic, now
+        self.lock = threading.Lock()
+        self.sessions, self.attempts, self.global_attempts = {}, {}, []
+        self.enrollments = {}
+        self.window, self.session_ttl, self.per_user, self.global_cap = 900, 600, 5, 120
+        self.max_users = 5000
+        self.enrollment_ttl = 900
+
+    def _key(self, user):
+        return hmac.new(self.salt, user.encode(), hashlib.sha256).digest()
+
+    def _clean(self, now):
+        self.sessions = {k: t for k, t in self.sessions.items() if t > now}
+        self.attempts = {k: recent for k, v in self.attempts.items()
+                         if (recent := [t for t in v if t > now - self.window])}
+        self.global_attempts = [t for t in self.global_attempts if t > now - self.window]
+        self.enrollments = {k: v for k, v in self.enrollments.items() if v[2] > now}
+
+    def select(self, source, text):
+        """Returns ('prompt'|'lookup'|'handoff'|'cancel'|'private', phone-or-None)
+        or None for all unrelated messages. Call only after signed webhook auth.
+        """
+        if not isinstance(source, dict) or not isinstance(text, str):
+            return None
+        text = text.strip()
+        if is_admin_command(text):
+            return ("admin", text[:500])
+        # A long tracking-prefixed input is still sensitive; do not relay it.
+        # Avoid running an unrestricted regex against large webhook messages.
+        long_input = len(text) > 120
+        if long_input:
+            prefix = re.match(r"^(?:ขอ)?(?:ติดตาม(?:สถานะ)?งาน|เช[็ค็ก]+สถานะงาน)(?:\s|$)", text[:120], re.I)
+            command = _COMMAND.fullmatch("ติดตามงาน malformed") if prefix else None
+        else:
+            command = _COMMAND.fullmatch(text)
+        if source.get("type") != "user":
+            return ("private", None) if command else None
+        user = source.get("userId", "")
+        if not isinstance(user, str) or not _UID.fullmatch(user):
+            return ("handoff", None) if command else None
+        key, now = self._key(user), self.clock()
+        with self.lock:
+            self._clean(now)
+            pending = key in self.sessions
+            if text == "ยกเลิกติดตามงาน" and pending:
+                self.sessions.pop(key, None)
+                return ("cancel", None)
+            if command:
+                arg = command.group(1)
+                if not arg:
+                    if len(self.sessions) >= self.max_users and key not in self.sessions:
+                        return ("handoff", None)
+                    self.sessions[key] = now + self.session_ttl
+                    return ("prompt", None)
+                phone = normalize_phone(arg)
+            elif pending:
+                # A normal standalone phone, with optional natural เบอร์ label.
+                # A non-tracking message is not consumed, preserving other bot work.
+                has_phone_label = re.match(r"^(?:เบอร์โทรศัพท์|เบอร์โทร|เบอร์)\s*[:：]?\s*", text)
+                candidate = re.sub(r"^(?:เบอร์โทรศัพท์|เบอร์โทร|เบอร์)\s*[:：]?\s*", "", text)
+                phone = normalize_phone(candidate)
+                # Preserve other work/quote/payment messages with ordinary
+                # numbers. Only phone-shaped input, explicit phone labels or
+                # order reference labels are tracking follow-ups.
+                phone_like = re.search(r"(?:\+?66|0)[0-9๐-๙ ()-]{7,15}[0-9๐-๙]", candidate.translate(_THAI_NUM))
+                if not phone and not (has_phone_label or phone_like or
+                    re.match(r"^(?:เลข(?:ที่|อ้างอิง)?งาน|รหัสงาน|เลขอ้างอิง)", candidate)):
+                    return None
+            else:
+                return None
+            attempts = self.attempts.get(key, [])
+            if (len(attempts) >= self.per_user or len(self.global_attempts) >= self.global_cap or
+                len(self.attempts) >= self.max_users and key not in self.attempts):
+                # Identical failure response, no phone-dependent rate differences.
+                return ("limited", None)
+            attempts.append(now)
+            self.attempts[key] = attempts
+            self.global_attempts.append(now)
+            self.sessions[key] = now + self.session_ttl
+            return ("lookup", phone) if phone else ("handoff", None)
+
+    def _issue_enrollment(self, line_key, phone_key):
+        """One-time proof of origin: a signed private LINE request and phone hash.
+        Not itself evidence of order ownership; admin verifies separately.
+        """
+        now = self.clock()
+        with self.lock:
+            self._clean(now)
+            if len(self.enrollments) >= self.max_users:
+                return None
+            code = "T-" + base64.b32encode(secrets.token_bytes(10)).decode("ascii")
+            ck = hmac.new(self.salt, code.encode(), hashlib.sha256).digest()
+            self.enrollments[ck] = (line_key, phone_key, now + self.enrollment_ttl)
+        return code
+
+    def approve(self, source, text, admin_line_id):
+        """Prepare a TSV row, never write a sheet, strictly admin-private only.
+        The administrator must independently verify WM order ownership before
+        invoking this explicit approval command. The code is short-lived and
+        can only bind the original authenticated requester, not a supplied UID.
+        """
+        user = source.get("userId", "") if isinstance(source, dict) else ""
+        if (not self.enabled or not isinstance(admin_line_id, str) or
+            not _UID.fullmatch(admin_line_id) or not isinstance(user, str) or
+            source.get("type") != "user" or not hmac.compare_digest(user, admin_line_id)):
+            return Reply(ADMIN_DENIED)
+        match = _ADMIN_PREFIX.match(text.strip()) if isinstance(text, str) else None
+        parts = [part.strip() for part in text.strip()[match.end():].split("|")] if match else []
+        if (len(parts)!=3 or not _ADMIN_CODE.fullmatch(parts[0].upper()) or
+            not _safe_name(parts[1]) or parts[2] not in ALLOWED_STATUS):
+            return Reply(ADMIN_FORMAT)
+        code, name, status = parts[0].upper(), parts[1], parts[2]
+        ck = hmac.new(self.salt, code.encode(), hashlib.sha256).digest()
+        now = self.clock()
+        with self.lock:
+            self._clean(now)
+            record = self.enrollments.pop(ck, None)
+            if not record:
+                return Reply(ADMIN_DENIED)
+            line_key, phone_key, _expiry = record
+            # Remove sibling challenge codes for this exact identity, preventing
+            # accidental double enrollment. A different owned order needs new proof.
+            self.enrollments = {k:v for k,v in self.enrollments.items()
+                                if (v[0],v[1]) != (line_key,phone_key)}
+        approved_at = self.now()
+        expire_at = approved_at + timedelta(days=14)
+        def stamp(value): return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00","Z")
+        jid = "WM-" + base64.b32encode(secrets.token_bytes(13)).decode("ascii")[:20]
+        values = ("WM", jid, line_key, phone_key, name, status, APPROVED, stamp(approved_at), stamp(expire_at))
+        return Reply("เตรียมแถวสำหรับทะเบียน WM ส่วนตัวแล้ว (ยังไม่ได้บันทึก)\n"
+                     "บันทึกรหัสติดตามกับเลขงาน WM ที่ตรวจสอบไว้ในทะเบียนแอดมิน และคัดลอกแถวด้านล่างเข้าชีตติดตามงาน\n\n"
+                     + "\t".join(values))
+
+    def resolve(self, source, selected):
+        action, phone = selected
+        if action == "prompt": return Reply(PROMPT if self.enabled else FALLBACK_PROMPT,card_kind="verification")
+        if action == "private": return Reply(PRIVATE_ONLY)
+        if action == "cancel": return Reply(CANCEL)
+        if action == "limited": return Reply(HANDOFF, card_kind="admin_pending")
+        if action != "lookup" or not self.enabled:
+            return Reply(HANDOFF, True, "admin_pending")
+        # Independent check because no request handler can supply arbitrary userId.
+        if source.get("type") != "user":
+            return Reply(PRIVATE_ONLY)
+        try:
+            line, ph = identity_keys(self.secret, source.get("userId", ""), phone)
+        except Exception:
+            return Reply(HANDOFF, True, "admin_pending")
+        try:
+            rows = self.read_rows()
+            found = find_approved_jobs(rows, line, ph, self.now())
+        except Exception:
+            # Never log credentials, IDs, worksheet contents, phone, or exceptions.
+            found = None
+        if not found:
+            code = self._issue_enrollment(line, ph)
+            # Identical generic response for unknown, mis-matched, expired,
+            # unapproved and unavailable read model; no existence oracle.
+            return Reply(HANDOFF + ("\nรหัสให้แอดมินตรวจสอบ: " + code if code else ""), True, "admin_pending")
+        name, statuses = found
+        # Customer view contains only name and actual approved production status.
+        return Reply("ชื่อ: " + name + "\nสถานะงาน:\n" + "\n".join("• " + s for s in statuses),card_kind="authorized_status",display_name=name,statuses=tuple(statuses))
