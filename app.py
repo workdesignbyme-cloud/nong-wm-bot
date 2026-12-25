@@ -20,8 +20,9 @@ from promo_campaign import build_monthly_artwork_png, decrypt_recipient_id, encr
 from facebook_daily import register_facebook_daily_routes
 from task_management import TaskManager
 from wm_intake import handle_intake, is_intake_request
-from wm_tracking import TrackingService, is_admin_command
+from wm_tracking import TrackingService, MAX_ROWS, is_admin_command
 from wm_tracking_card import make_line_message
+from urllib.parse import quote as url_quote
 
 # Secrets are intentionally read ONLY from Render Environment Variables.
 LINE_ACCESS_TOKEN = os.environ.get("LINE_ACCESS_TOKEN", "").strip()
@@ -385,8 +386,52 @@ def _sheets_request(method, url, **kwargs):
 
 
 
-# Safe fallback only. Does not configure any reader or introduce any database access.
-tracking_service = TrackingService(enabled=False)
+# Separate, least-privilege customer tracking reader. Never configure this ID to
+# the original jobs, ledger, leads, customer history, or any MEMOIR workbook.
+# The feature defaults closed; even when unavailable the private chat can request
+# an admin verification without passing the entered phone into AI/relay/logs.
+# Separate operational approval switch. The secure mode cannot be activated
+# accidentally by setting only the feature flag before owner review.
+WM_TRACKING_ENABLED = (os.environ.get("WM_TRACKING_ENABLED", "").strip() == "1"
+                       and os.environ.get("WM_TRACKING_SOURCE_APPROVED", "").strip()
+                       == "WM_PRIVATE_REGISTRY_VERIFIED")
+WM_TRACKING_SHEET_ID = os.environ.get("WM_TRACKING_SHEET_ID", "").strip()
+WM_TRACKING_SECRET = os.environ.get("WM_TRACKING_SECRET", "")
+WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON = os.environ.get("WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON", "")
+
+def _read_tracking_rows():
+    forbidden = {GOOGLE_SHEET_ID, WM_JOBS_SHEET_ID, WM_CRM_SHEET_ID,
+                 WM_LEDGER_SHEET_ID, WM_DOCS_SHEET_ID}
+    if (not WM_TRACKING_ENABLED
+        or not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", WM_TRACKING_SHEET_ID)
+        or WM_TRACKING_SHEET_ID in forbidden
+        or not WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON):
+        raise RuntimeError("tracking private reader is not configured")
+    # Separate credential must have Viewer access solely to the dedicated
+    # tracking read model, not access to the original accounting workbook.
+    info = json.loads(WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON)
+    if not isinstance(info, dict) or not info.get("client_email"):
+        raise RuntimeError("tracking viewer is not configured")
+    if GOOGLE_SERVICE_ACCOUNT_JSON:
+        intake_info = json.loads(GOOGLE_SERVICE_ACCOUNT_JSON)
+        if info.get("client_email") == intake_info.get("client_email"):
+            raise RuntimeError("tracking requires a separate viewer identity")
+    creds = Credentials.from_service_account_info(
+        info, scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"])
+    creds.refresh(GoogleAuthRequest())
+    # Additional sentinel row ensures an oversized read model fails closed.
+    a1 = url_quote("'WM_TRACKING_READ_MODEL'!A1:I" + str(MAX_ROWS + 2), safe="")
+    url = f"https://sheets.googleapis.com/v4/spreadsheets/{WM_TRACKING_SHEET_ID}/values/{a1}"
+    response = requests.get(url, headers={"Authorization": "Bearer " + creds.token},
+                            params={"valueRenderOption": "FORMATTED_VALUE"}, timeout=10)
+    response.raise_for_status()
+    return response.json().get("values")
+
+tracking_service = TrackingService(
+    enabled=WM_TRACKING_ENABLED,
+    secret=WM_TRACKING_SECRET,
+    read_rows=_read_tracking_rows,
+)
 
 def _send_tracking_reply(source, selection, reply_token, event_key):
     """Reply only to the signed event's existing replyToken. No public route."""
@@ -399,7 +444,7 @@ def _send_tracking_reply(source, selection, reply_token, event_key):
                 headers={"Authorization": "Bearer " + LINE_ACCESS_TOKEN,
                          "Content-Type": "application/json"},
                 json={"replyToken": reply_token,
-                       "messages": [make_line_message(result, allow_status=False)]},
+                       "messages": [make_line_message(result, allow_status=True)]},
                 timeout=10)
             response.raise_for_status()
         except requests.RequestException:
