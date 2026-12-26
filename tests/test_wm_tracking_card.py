@@ -1,7 +1,7 @@
 import json
 import unittest
 from wm_tracking import Reply, TrackingService, HANDOFF
-from wm_tracking_card import make_line_message, _stage_rows
+from wm_tracking_card import make_line_message
 from test_wm_tracking import source, PHONE
 
 class FlexCardTests(unittest.TestCase):
@@ -24,24 +24,22 @@ class FlexCardTests(unittest.TestCase):
     def test_fallback_does_not_render_status_object_even_if_accidental(self):
         reply=Reply("secret name",card_kind="authorized_status",display_name="ชื่อทดสอบ",statuses=("กำลังผลิต",))
         self.assertEqual(make_line_message(reply),{"type":"text","text":HANDOFF})
-    def test_verified_status_active_only_no_completed_ticks(self):
+    def test_verified_status_only_name_and_current_status(self):
         reply=Reply("",card_kind="authorized_status",display_name="ชื่อทดสอบ",statuses=("กำลังผลิต",))
         message=make_line_message(reply,allow_status=True)
         out=json.dumps(message,ensure_ascii=False)
         self.assertIn("ชื่อทดสอบ",out)
         self.assertIn("กำลังผลิต",out)
-        self.assertIn("ขั้นตอนตัวอย่าง (ขึ้นกับประเภทงาน)",out)
-        self.assertNotIn("✓",out)
         self.assertNotIn("ชื่อทดสอบ",message["altText"])
-        # Only the current stage row is active; labels are not completion claims.
-        active=[r["contents"][1]["text"] for r in _stage_rows("กำลังผลิต")
-                if r["contents"][0]["text"]=="●"]
-        self.assertEqual(active,["กำลังผลิต"])
-    def test_waiting_not_shown_as_in_progress_and_delivery_no_install(self):
-        self.assertEqual([r["contents"][1]["text"] for r in _stage_rows("รอผลิต")
-                    if r["contents"][0]["text"]=="●"],["รอผลิต"])
-        out=json.dumps(_stage_rows("จัดส่งแล้ว"),ensure_ascii=False)
+        for unexpected in ["รอออกแบบ","รออนุมัติแบบ","รอติดตั้ง","เสร็จแล้ว","ขั้นตอนตัวอย่าง","ต้นทุน","กำไร",PHONE]:
+            self.assertNotIn(unexpected,out)
+    def test_multiple_verified_jobs_show_only_their_actual_statuses(self):
+        reply=Reply("",card_kind="authorized_status",display_name="ชื่อทดสอบ",statuses=("กำลังผลิต","จัดส่งแล้ว"))
+        out=json.dumps(make_line_message(reply,allow_status=True),ensure_ascii=False)
+        self.assertIn("กำลังผลิต",out)
+        self.assertIn("จัดส่งแล้ว",out)
         self.assertNotIn("นัดติดตั้ง",out)
+        self.assertNotIn("เสร็จแล้ว",out)
     def test_invalid_status_or_name_fails_closed(self):
         for n,s in [("ชื่อทดสอบ","CLOSED"),("ราคา 5000","กำลังผลิต")]:
             self.assertEqual(make_line_message(Reply("",card_kind="authorized_status",
