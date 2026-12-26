@@ -38,15 +38,20 @@ CANCEL = "ยกเลิกการตรวจสอบสถานะงา�
 ADMIN_DENIED = "ไม่สามารถใช้คำสั่งจัดเตรียมทะเบียนติดตามงานได้ค่ะ"
 ADMIN_FORMAT = ("รูปแบบ: WM TRACK APPROVE รหัส T-... | เลขงาน WM-... ที่ตรวจแล้ว | ชื่อแสดงของลูกค้า | สถานะผลิตจริง\n"
                 "ต้องตรวจเจ้าของงานและเลขอ้างอิง WM จากหลักฐานเดิมก่อนทุกครั้ง")
-_ADMIN_PREFIX = re.compile(r"^WM\s+TRACK\s+APPROVE(?:\s|$)", re.I)
+_ADMIN_PREFIX = re.compile(r"^WM\s+TRACK\s+APPROVE", re.I)
+# A malformed/zero-width-prefixed private command may contain identity data:
+# intercept before the normal AI/relay paths but never execute it as approval.
+def _command_text(text):
+    return text.strip().lstrip("\ufeff\u200b\u2060 \t\r\n").strip()
 _ADMIN_CODE = re.compile(r"^T-[A-Z2-7]{16}$", re.ASCII)
 # This is an owner-assigned permanent WM job ID, not a row number or phone.
 _JOB_REF = re.compile(r"^WM-[A-Z0-9][A-Z0-9-]{3,39}$", re.ASCII)
 def is_admin_command(text):
-    return isinstance(text, str) and bool(_ADMIN_PREFIX.match(text.strip()))
+    return isinstance(text, str) and bool(_ADMIN_PREFIX.match(_command_text(text)))
 
 _COMMAND = re.compile(r"^(?:ขอ)?(?:ติดตาม(?:สถานะ)?งาน|เช[็ค็ก]+สถานะงาน)(?:\s+(.*))?$", re.I)
 _ENROLL_COMMAND = re.compile(r"^ผูกงานเพิ่ม(?:\s+(.*))?$", re.I)
+_SENSITIVE_PREFIX = re.compile(r"^(?:(?:ขอ)?(?:ติดตาม(?:สถานะ)?งาน|เช[็ค็ก]+สถานะงาน)|ผูกงานเพิ่ม)", re.I)
 _PHONE = re.compile(r"^(?:0[1-9]\d{7,8}|\+?66[1-9]\d{7,8})$", re.ASCII)
 _UID = re.compile(r"^U[0-9a-f]{32}$", re.ASCII)
 _DIGEST = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
@@ -175,21 +180,23 @@ class TrackingService:
         """
         if not isinstance(source, dict) or not isinstance(text, str):
             return None
-        text = text.strip()
+        text = _command_text(text)
         if is_admin_command(text):
             return ("admin", text[:500])
         # A long tracking-prefixed input is still sensitive; do not relay it.
         # Avoid running an unrestricted regex against large webhook messages.
         long_input = len(text) > 120
         enroll = False
-        if long_input:
-            prefix = re.match(r"^(?:(?:ขอ)?(?:ติดตาม(?:สถานะ)?งาน|เช[็ค็ก]+สถานะงาน)|ผูกงานเพิ่ม)(?:\s|$)", text[:120], re.I)
-            command = _COMMAND.fullmatch("ติดตามงาน malformed") if prefix else None
-        else:
+        command = None
+        if not long_input:
             command = _ENROLL_COMMAND.fullmatch(text)
             enroll = command is not None
             if not command:
                 command = _COMMAND.fullmatch(text)
+        if not command and _SENSITIVE_PREFIX.match(text[:120]):
+            # Malformed prefixes are a private handoff; never extract a phone
+            # or fall through to a dashboard preview/AI with the raw message.
+            command = _COMMAND.fullmatch("ติดตามงาน malformed")
         if source.get("type") != "user":
             return ("private", None) if command else None
         user = source.get("userId", "")
@@ -263,8 +270,12 @@ class TrackingService:
             not _UID.fullmatch(admin_line_id) or not isinstance(user, str) or
             source.get("type") != "user" or not hmac.compare_digest(user, admin_line_id)):
             return Reply(ADMIN_DENIED)
-        match = _ADMIN_PREFIX.match(text.strip()) if isinstance(text, str) else None
-        parts = [part.strip() for part in text.strip()[match.end():].split("|")] if match else []
+        command = _command_text(text) if isinstance(text,str) else ""
+        match = _ADMIN_PREFIX.match(command)
+        # Catch malformed commands for privacy, but only execute the exact
+        # documented space-delimited syntax.
+        parts = ([part.strip() for part in command[match.end():].split("|")]
+                 if match and len(command)>match.end() and command[match.end()].isspace() else [])
         if (len(parts)!=4 or not _ADMIN_CODE.fullmatch(parts[0].upper()) or
             not _JOB_REF.fullmatch(parts[1].upper()) or
             re.search(r"(?:MEMOIR|M9$|M8$)", parts[1], re.I) or

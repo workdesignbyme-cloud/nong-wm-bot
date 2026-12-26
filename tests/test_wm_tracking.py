@@ -210,6 +210,22 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(self.answer(svc,"ผูกงานเพิ่ม "+PHONE).text,HANDOFF)
         self.assertEqual(self.reads,0)
 
+    def test_malformed_private_prefix_intercepted_without_customer_disclosure(self):
+        svc=self.service()
+        for msg in ("ติดตามงาน:"+PHONE, "ติดตามงาน"+PHONE, "\ufeff\u200b ติดตามงาน:"+PHONE, "ผูกงานเพิ่ม:"+PHONE):
+            result=self.answer(svc,msg)
+            self.assertEqual(result.text,HANDOFF)
+            self.assertNotIn(PHONE,result.text)
+        self.assertEqual(self.reads,0)
+
+    def test_malformed_private_admin_command_never_consumes_challenge(self):
+        svc=self.service([list(HEADER)])
+        code=self.answer(svc,"ติดตามงาน "+PHONE).text.rsplit(" ",1)[1]
+        raw="WM TRACK APPROVE"+code+" | WM-TEST-0001 | ลูกค้าทดสอบ ก | กำลังผลิต"
+        self.assertTrue(is_admin_command(raw))
+        self.assertEqual(svc.approve(source(B),raw,B).text,ADMIN_FORMAT)
+        self.assertIn("ยังไม่ได้บันทึก",svc.approve(source(B),"WM TRACK APPROVE "+code+" | WM-TEST-0001 | ลูกค้าทดสอบ ก | กำลังผลิต",B).text)
+
     def test_admin_challenge_expires(self):
         svc = self.service([list(HEADER)])
         code = self.answer(svc,"ติดตามงาน "+PHONE).text.rsplit(" ",1)[1]
@@ -300,6 +316,13 @@ class SignedWebhookTests(unittest.TestCase):
         self.assertFalse(self.relay or self.alerts or self.normal)
         self.assertNotIn(PHONE,self.sent[-1][1])
         self.assertNotIn("กำลังผลิต",self.sent[-1][1])
+
+    def test_signed_malformed_tracking_never_reaches_ai_relay(self):
+        self.post("\ufeff\u200b ติดตามงาน:"+PHONE)
+        self.assertEqual(self.sent[-1][1],HANDOFF)
+        self.post("WM TRACK APPROVE:T-AAAAAAAAAAAAAAAA | WM-TEST-0001 | ลูกค้าทดสอบ ก | กำลังผลิต",eventid="event2")
+        self.assertEqual(self.sent[-1][1],ADMIN_DENIED)
+        self.assertFalse(self.relay or self.alerts or self.normal)
 
     def test_untrusted_webhook_rejected_before_any_lookup(self):
         self.assertEqual(self.post("ติดตามงาน "+PHONE,signed=False),("Unauthorized",401))
