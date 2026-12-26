@@ -35,9 +35,9 @@ def is_preview_command(text):
     """Recognize the explicit command, including a missing or malformed argument."""
     if not isinstance(text, str):
         return False
-    value = text.strip()
-    return value == COMMAND or (value.startswith(COMMAND) and
-                                len(value) > len(COMMAND) and value[len(COMMAND)].isspace())
+    # Treat an unmistakable command prefix as private even if spacing is wrong.
+    # It must not fall through to ordinary customer relays, logs, tasks or AI.
+    return re.sub(r"^[\s\ufeff\u200b\u200c\u200d]+", "", text).startswith(COMMAND)
 
 
 def payment_preview(text, *, signature_verified, source_type, user_id, admin_id):
@@ -54,7 +54,9 @@ def payment_preview(text, *, signature_verified, source_type, user_id, admin_id)
         return None
     if not is_preview_command(text):
         return None
-    message=text.strip()
+    message=re.sub(r"^[\s\ufeff\u200b\u200c\u200d]+", "", text).rstrip()
+    if len(message) <= len(COMMAND) or not message[len(COMMAND)].isspace():
+        return USAGE
     parts=[p.strip() for p in message[len(COMMAND):].strip().split("|")]
     if len(parts)!=5 or not REF.fullmatch(parts[0]):
         return USAGE

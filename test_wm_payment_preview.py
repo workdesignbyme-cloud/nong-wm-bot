@@ -41,4 +41,9 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(self.preview(message),self.preview(message))
         self.assertIn('REF ซ้ำ',self.preview(message))
 
+    def test_malformed_prefix_is_private_and_usage_only(self):
+        for text in ("ตรวจยอดตัวอย่างTEST123 | 100 | 0 | 0 | 1", "ตรวจยอดตัวอย่าง: TEST123 | 100 | 0 | 0 | 1"):
+            self.assertIn("พิมพ์", self.preview(text))
+    def test_zero_width_lead_is_private(self):
+        self.assertIn("90.00 บาท", self.preview("\ufeff\u200b ตรวจยอดตัวอย่าง TEST123 | 100 | 0 | 0 | 10"))
 if __name__ == '__main__': unittest.main()

@@ -123,4 +123,20 @@ class CallbackPreviewTests(unittest.TestCase):
         self.ns['app'].logger.exception.assert_not_called()
 
 
+    def test_no_space_or_punctuation_variants_never_relay(self):
+        for text in ("ตรวจยอดตัวอย่างTEST123 | 100 | 0 | 0 | 1", "ตรวจยอดตัวอย่าง: TEST123 | 100 | 0 | 0 | 1"):
+            self.ns["requests"].post.reset_mock()
+            self.assertEqual(signed_event(self.ns, text=text, user="outside"), ("OK",200))
+            self.ns["requests"].post.assert_not_called()
+
+    def test_zero_width_group_variant_never_relay(self):
+        self.assertEqual(signed_event(self.ns, text="\ufeff\u200b " + EXAMPLE, source_type="group"),("OK",200))
+        self.ns["requests"].post.assert_not_called()
+
+    def test_private_malformed_prefix_usage_only(self):
+        self.assertEqual(signed_event(self.ns, text="ตรวจยอดตัวอย่าง: TEST123 | 100 | 0 | 0 | 1"),("OK",200))
+        text=self.ns["requests"].post.call_args.kwargs["json"]["messages"][0]["text"]
+        self.assertIn("พิมพ์",text)
+        self.assertNotIn("ยอดค้างหลังรับ",text)
+
 if __name__=='__main__': unittest.main()
