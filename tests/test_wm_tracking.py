@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from wm_tracking import (HEADER, HANDOFF, PRIVATE_ONLY, PROMPT, FALLBACK_PROMPT, CANCEL,
                          MAX_ROWS, TrackingService, identity_keys, normalize_phone,
-                         find_approved_jobs, is_admin_command, ADMIN_DENIED)
+                         find_approved_jobs, is_admin_command, ADMIN_DENIED, ADMIN_FORMAT)
 
 SECRET = "synthetic-testing-only-tracking-secret"
 LINE_SECRET = "synthetic-test-line-webhook"
@@ -155,7 +155,7 @@ class TrackingTests(unittest.TestCase):
         svc = self.service([list(HEADER)])
         unknown = self.answer(svc,"ติดตามงาน " + PHONE)
         code = unknown.text.rsplit(" ",1)[1]
-        command = "WM TRACK APPROVE " + code + " | ลูกค้าทดสอบ ก | กำลังผลิต"
+        command = "WM TRACK APPROVE " + code + " | WM-TEST-0001 | ลูกค้าทดสอบ ก | กำลังผลิต"
         self.assertEqual(svc.approve(source(A),command,B).text,ADMIN_DENIED)
         self.assertEqual(svc.approve(source(B,"group"),command,B).text,ADMIN_DENIED)
         result = svc.approve(source(B), command, B)
@@ -165,17 +165,55 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(row[4:7],["ลูกค้าทดสอบ ก","กำลังผลิต","APPROVED"])
         self.assertNotIn(PHONE,result.text)
         self.assertNotIn(A,result.text)
+        self.assertNotIn("WM-TEST-0001",result.text)
         self.assertEqual(svc.approve(source(B),command,B).text,ADMIN_DENIED)
         approved = self.service([list(HEADER),row])
         self.assertEqual(self.answer(approved,"ติดตามงาน "+PHONE).text,
                          "ชื่อ: ลูกค้าทดสอบ ก\nสถานะงาน:\n• กำลังผลิต")
         self.assertTrue(self.answer(approved,"ติดตามงาน "+PHONE,B).text.startswith(HANDOFF))
 
+    def test_admin_requires_explicit_verified_wm_job_reference(self):
+        svc = self.service([list(HEADER)])
+        code = self.answer(svc,"ติดตามงาน " + PHONE).text.rsplit(" ",1)[1]
+        for job in ["", "เลขแถว 3", "M9", "WM-MEMOIR-0001", "WM-TEST-M9", "123"]:
+            command = "WM TRACK APPROVE " + code + " | " + job + " | ลูกค้าทดสอบ ก | กำลังผลิต"
+            self.assertEqual(svc.approve(source(B), command, B).text, ADMIN_FORMAT)
+        old_format = "WM TRACK APPROVE " + code + " | ลูกค้าทดสอบ ก | กำลังผลิต"
+        self.assertEqual(svc.approve(source(B),old_format,B).text, ADMIN_FORMAT)
+        valid = svc.approve(source(B), "WM TRACK APPROVE "+code+" | WM-TEST-0001 | ลูกค้าทดสอบ ก | กำลังผลิต",B)
+        self.assertIn("ยังไม่ได้บันทึก", valid.text)
+
+    def test_stable_id_prevents_duplicate_reenrollment(self):
+        svc=self.service([list(HEADER)])
+        rows=[]
+        for job in ["WM-TEST-0001","wm-test-0001","WM-TEST-0002"]:
+            code=self.answer(svc,"ผูกงานเพิ่ม "+PHONE).text.rsplit(" ",1)[1]
+            prepared=svc.approve(source(B),"WM TRACK APPROVE "+code+" | "+job+" | ลูกค้าทดสอบ ก | กำลังผลิต",B)
+            rows.append(prepared.text.split("\n\n")[1].split("\t"))
+        self.assertEqual(rows[0][1], rows[1][1])
+        self.assertNotEqual(rows[0][1], rows[2][1])
+        self.assertIsNone(find_approved_jobs([list(HEADER),rows[0],rows[1]],*identity_keys(SECRET,A,PHONE),NOW))
+        self.assertEqual(self.reads,0)
+
+    def test_existing_customer_can_request_new_job_without_exposing_any_record(self):
+        svc=self.service()
+        prompt=self.answer(svc,"ผูกงานเพิ่ม")
+        self.assertIn("ผูกงานเพิ่ม 08XXXXXXXX",prompt.text)
+        self.assertTrue(self.answer(svc,"ผูกงานเพิ่ม "+PHONE).text.startswith(HANDOFF+"\nรหัสให้แอดมินตรวจสอบ: T-"))
+        self.assertEqual(self.answer(svc,"ผูกงานเพิ่ม "+PHONE, B,kind="group").text,PRIVATE_ONLY)
+        self.assertEqual(self.reads,0)
+
+    def test_disabled_additional_enrollment_is_handoff_without_reader(self):
+        svc=self.service(enabled=False)
+        self.assertEqual(self.answer(svc,"ผูกงานเพิ่ม").text,FALLBACK_PROMPT)
+        self.assertEqual(self.answer(svc,"ผูกงานเพิ่ม "+PHONE).text,HANDOFF)
+        self.assertEqual(self.reads,0)
+
     def test_admin_challenge_expires(self):
         svc = self.service([list(HEADER)])
         code = self.answer(svc,"ติดตามงาน "+PHONE).text.rsplit(" ",1)[1]
         self.t += 901
-        self.assertEqual(svc.approve(source(B),"WM TRACK APPROVE "+code+" | ลูกค้าทดสอบ ก | กำลังผลิต",B).text,ADMIN_DENIED)
+        self.assertEqual(svc.approve(source(B),"WM TRACK APPROVE "+code+" | WM-TEST-0001 | ลูกค้าทดสอบ ก | กำลังผลิต",B).text,ADMIN_DENIED)
 
     def test_malformed_attempts_rate_limited(self):
         svc = self.service()
@@ -251,9 +289,16 @@ class SignedWebhookTests(unittest.TestCase):
         self.assertEqual(self.post(PHONE,eventid="event2"),("OK",200))
         self.assertEqual(self.sent[-1][1], "ชื่อ: ลูกค้าทดสอบ ก\nสถานะงาน:\n• กำลังผลิต")
     def test_unauthorized_admin_command_bypasses_ai(self):
-        self.post("WM TRACK APPROVE T-AAAAAAAAAAAAAAAA | ลูกค้าทดสอบ ก | กำลังผลิต")
+        self.post("WM TRACK APPROVE T-AAAAAAAAAAAAAAAA | WM-TEST-0001 | ลูกค้าทดสอบ ก | กำลังผลิต")
         self.assertEqual(self.sent,[("r1",ADMIN_DENIED)])
         self.assertFalse(self.relay or self.normal)
+    def test_signed_additional_enrollment_bypasses_ai_and_does_not_disclose_status(self):
+        self.post("ผูกงานเพิ่ม "+PHONE)
+        self.assertTrue(self.sent[-1][1].startswith(HANDOFF+"\nรหัสให้แอดมินตรวจสอบ: T-"))
+        self.assertFalse(self.relay or self.alerts or self.normal)
+        self.assertNotIn(PHONE,self.sent[-1][1])
+        self.assertNotIn("กำลังผลิต",self.sent[-1][1])
+
     def test_untrusted_webhook_rejected_before_any_lookup(self):
         self.assertEqual(self.post("ติดตามงาน "+PHONE,signed=False),("Unauthorized",401))
         self.assertFalse(self.sent or self.relay or self.normal)

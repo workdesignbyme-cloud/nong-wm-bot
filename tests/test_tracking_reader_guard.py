@@ -6,7 +6,8 @@ import re
 import unittest
 from urllib.parse import quote
 from types import SimpleNamespace
-from wm_tracking import HEADER
+from wm_tracking import HEADER, TrackingService
+from wm_tracking_card import make_line_message
 class ReaderBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.reads=[]; self.creds=[]; self.tree=ast.parse((pathlib.Path(__file__).parents[1]/"app.py").read_text())
@@ -27,8 +28,8 @@ class ReaderBoundaryTests(unittest.TestCase):
             WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON=json.dumps({"client_email":"viewer@example.invalid"}),
             Credentials=SimpleNamespace(from_service_account_info=factory),
             GoogleAuthRequest=lambda:None,requests=SimpleNamespace(get=get))
-        fn=next(x for x in self.tree.body if isinstance(x,ast.FunctionDef) and x.name=="_read_tracking_rows")
-        exec(compile(ast.Module(body=[fn],type_ignores=[]),"reader","exec"),self.env)
+        fns=[x for x in self.tree.body if isinstance(x,ast.FunctionDef) and x.name in {"_tracking_reader_info","_read_tracking_rows"}]
+        exec(compile(ast.Module(body=fns,type_ignores=[]),"reader","exec"),self.env)
     def test_flag_and_source_approval_required(self):
         node=next(x for x in self.tree.body if isinstance(x,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="WM_TRACKING_ENABLED" for t in x.targets))
         self.assertIn("WM_TRACKING_SOURCE_APPROVED",ast.unparse(node))
@@ -50,3 +51,30 @@ class ReaderBoundaryTests(unittest.TestCase):
         self.assertIn("/"+("T"*40)+"/values/",url)
         self.assertIn("WM_TRACKING_READ_MODEL",url)
         self.assertIn("A1%3AI1002",url)
+
+    def test_bad_configuration_does_not_begin_lookup(self):
+        for invalid in ("", "{", "[]", '{"client_email":""}'):
+            self.env["WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON"]=invalid
+            self.assertIsNone(self.env["_tracking_reader_info"]())
+            with self.assertRaises(RuntimeError): self.env["_read_tracking_rows"]()
+        self.assertFalse(self.creds or self.reads)
+        node=next(x for x in self.tree.body if isinstance(x,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="tracking_service" for t in x.targets))
+        self.assertIn("_tracking_reader_info() is not None",ast.unparse(node))
+
+    def test_actual_dispatch_card_uses_disabled_state_and_generic_admin_alert(self):
+        sent=[]; alerts=[]
+        fn=next(x for x in self.tree.body if isinstance(x,ast.FunctionDef) and x.name=="_send_tracking_reply")
+        svc=TrackingService(enabled=False)
+        env=dict(tracking_service=svc,ADMIN_LINE_USER_ID="U"+"1"*32,LINE_ACCESS_TOKEN="synthetic",
+                 make_line_message=make_line_message,
+                 requests=SimpleNamespace(post=lambda *a,**kw: (sent.append(kw["json"]) or SimpleNamespace(raise_for_status=lambda:None))),
+                 notify_admin_contact=lambda *a: alerts.append(a),LINE_OA_CHAT_URL="https://example.invalid")
+        exec(compile(ast.Module(body=[fn],type_ignores=[]),"reply","exec"),env)
+        src={"type":"user","userId":"U"+"0"*32}
+        for message in ("ติดตามงาน","0890000001"):
+            env["_send_tracking_reply"](src,svc.select(src,message),"synthetic","evt")
+        out=json.dumps(sent,ensure_ascii=False)
+        self.assertIn("ยังไม่เปิดค้นหาอัตโนมัติ",out)
+        self.assertNotIn("0890000001",out)
+        self.assertNotIn("รหัสให้แอดมินตรวจสอบ: T-",out)
+        self.assertEqual(alerts,[("LINE Official Account","คำขอติดตามงานที่ต้องตรวจสอบ","evt",True,"https://example.invalid")])

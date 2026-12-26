@@ -48,24 +48,6 @@ def _verification(reply, pending=False, secure=False):
         if match: contents.append(_text("รหัสให้แอดมินตรวจสอบ: "+match.group(1),ESPRESSO,"sm","bold"))
     return _card("ตรวจสอบสถานะงาน",contents)
 
-def _stage_rows(status):
-    # Stages are an illustrative sequence. Do not assert completed historical
-    # steps. Replace the active stage label with the exact approved status,
-    # and avoid suggesting installation when fulfillment is pickup/shipping.
-    steps=["รอออกแบบ","รอตรวจแบบ","กำลังผลิต","นัดติดตั้ง","เสร็จแล้ว"]
-    if status=="รอแอดมินตรวจสอบ":
-        steps.insert(0,status); active=0
-    elif status in {"รอออกแบบ","กำลังออกแบบ"}: active=0
-    elif status=="รออนุมัติแบบ": active=1
-    elif status in {"รอผลิต","กำลังผลิต"}: active=2
-    elif status in {"รอติดตั้ง","กำลังติดตั้ง"}: active=3
-    elif status in {"พร้อมรับงาน","จัดส่งแล้ว"}:
-        steps[3]=status; active=3
-    else: active=4
-    steps[active]=status
-    # Every non-current step remains neutral: there are no "completed" ticks.
-    return [_row(s,i==active) for i,s in enumerate(steps)]
-
 def make_line_message(reply, *, allow_status=False):
     kind=getattr(reply,"card_kind","")
     if kind=="verification":
@@ -81,12 +63,11 @@ def make_line_message(reply, *, allow_status=False):
             return {"type":"text","text":HANDOFF}
         components=[_text("ชื่อลูกค้า",MUTED,"xs"),_text(name,ESPRESSO,"lg","bold"),
                     _text("สถานะงานปัจจุบัน",MUTED,"xs")]
+        # Only the approved current status for each owned job; no inferred
+        # history or example production steps. In particular never imply
+        # installation, delivery, or completion if not explicitly approved.
         if len(statuses)==1:
-            status=statuses[0]
-            components += [_text(status,ESPRESSO,"lg","bold"),{"type":"separator","color":LIGHT},
-                _text("ขั้นตอนตัวอย่าง (ขึ้นกับประเภทงาน)",MUTED,"xs")]
-            components += _stage_rows(status)
-            components.append(_text("● คือสถานะที่ยืนยันล่าสุด ขั้นอื่นไม่ใช่การยืนยันว่าผ่านแล้ว",MUTED,"xs"))
+            components.append(_text(statuses[0],ESPRESSO,"lg","bold"))
         else:
             components.extend(_row(s,True) for s in statuses)
         return _card("สถานะงานของคุณ",components)

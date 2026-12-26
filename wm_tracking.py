@@ -36,14 +36,17 @@ HANDOFF = ("ยังไม่สามารถยืนยันข้อม�
 PRIVATE_ONLY = "เพื่อความเป็นส่วนตัว โปรดใช้เมนูติดตามงานในแชต LINE ส่วนตัวกับ WM Design นะคะ"
 CANCEL = "ยกเลิกการตรวจสอบสถานะงานแล้วค่ะ"
 ADMIN_DENIED = "ไม่สามารถใช้คำสั่งจัดเตรียมทะเบียนติดตามงานได้ค่ะ"
-ADMIN_FORMAT = ("รูปแบบ: WM TRACK APPROVE รหัส T-... | ชื่อแสดงของลูกค้า | สถานะผลิตจริง\n"
+ADMIN_FORMAT = ("รูปแบบ: WM TRACK APPROVE รหัส T-... | เลขงาน WM-... ที่ตรวจแล้ว | ชื่อแสดงของลูกค้า | สถานะผลิตจริง\n"
                 "ต้องตรวจเจ้าของงานและเลขอ้างอิง WM จากหลักฐานเดิมก่อนทุกครั้ง")
 _ADMIN_PREFIX = re.compile(r"^WM\s+TRACK\s+APPROVE(?:\s|$)", re.I)
 _ADMIN_CODE = re.compile(r"^T-[A-Z2-7]{16}$", re.ASCII)
+# This is an owner-assigned permanent WM job ID, not a row number or phone.
+_JOB_REF = re.compile(r"^WM-[A-Z0-9][A-Z0-9-]{3,39}$", re.ASCII)
 def is_admin_command(text):
     return isinstance(text, str) and bool(_ADMIN_PREFIX.match(text.strip()))
 
 _COMMAND = re.compile(r"^(?:ขอ)?(?:ติดตาม(?:สถานะ)?งาน|เช[็ค็ก]+สถานะงาน)(?:\s+(.*))?$", re.I)
+_ENROLL_COMMAND = re.compile(r"^ผูกงานเพิ่ม(?:\s+(.*))?$", re.I)
 _PHONE = re.compile(r"^(?:0[1-9]\d{7,8}|\+?66[1-9]\d{7,8})$", re.ASCII)
 _UID = re.compile(r"^U[0-9a-f]{32}$", re.ASCII)
 _DIGEST = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
@@ -178,11 +181,15 @@ class TrackingService:
         # A long tracking-prefixed input is still sensitive; do not relay it.
         # Avoid running an unrestricted regex against large webhook messages.
         long_input = len(text) > 120
+        enroll = False
         if long_input:
-            prefix = re.match(r"^(?:ขอ)?(?:ติดตาม(?:สถานะ)?งาน|เช[็ค็ก]+สถานะงาน)(?:\s|$)", text[:120], re.I)
+            prefix = re.match(r"^(?:(?:ขอ)?(?:ติดตาม(?:สถานะ)?งาน|เช[็ค็ก]+สถานะงาน)|ผูกงานเพิ่ม)(?:\s|$)", text[:120], re.I)
             command = _COMMAND.fullmatch("ติดตามงาน malformed") if prefix else None
         else:
-            command = _COMMAND.fullmatch(text)
+            command = _ENROLL_COMMAND.fullmatch(text)
+            enroll = command is not None
+            if not command:
+                command = _COMMAND.fullmatch(text)
         if source.get("type") != "user":
             return ("private", None) if command else None
         user = source.get("userId", "")
@@ -198,6 +205,8 @@ class TrackingService:
             if command:
                 arg = command.group(1)
                 if not arg:
+                    if enroll:
+                        return ("enroll_prompt", None)
                     if len(self.sessions) >= self.max_users and key not in self.sessions:
                         return ("handoff", None)
                     self.sessions[key] = now + self.session_ttl
@@ -227,7 +236,7 @@ class TrackingService:
             self.attempts[key] = attempts
             self.global_attempts.append(now)
             self.sessions[key] = now + self.session_ttl
-            return ("lookup", phone) if phone else ("handoff", None)
+            return ("enroll" if enroll else "lookup", phone) if phone else ("handoff", None)
 
     def _issue_enrollment(self, line_key, phone_key):
         """One-time proof of origin: a signed private LINE request and phone hash.
@@ -256,10 +265,12 @@ class TrackingService:
             return Reply(ADMIN_DENIED)
         match = _ADMIN_PREFIX.match(text.strip()) if isinstance(text, str) else None
         parts = [part.strip() for part in text.strip()[match.end():].split("|")] if match else []
-        if (len(parts)!=3 or not _ADMIN_CODE.fullmatch(parts[0].upper()) or
-            not _safe_name(parts[1]) or parts[2] not in ALLOWED_STATUS):
+        if (len(parts)!=4 or not _ADMIN_CODE.fullmatch(parts[0].upper()) or
+            not _JOB_REF.fullmatch(parts[1].upper()) or
+            re.search(r"(?:MEMOIR|M9$|M8$)", parts[1], re.I) or
+            not _safe_name(parts[2]) or parts[3] not in ALLOWED_STATUS):
             return Reply(ADMIN_FORMAT)
-        code, name, status = parts[0].upper(), parts[1], parts[2]
+        code, job_ref, name, status = parts[0].upper(), parts[1].upper(), parts[2], parts[3]
         ck = hmac.new(self.salt, code.encode(), hashlib.sha256).digest()
         now = self.clock()
         with self.lock:
@@ -275,19 +286,26 @@ class TrackingService:
         approved_at = self.now()
         expire_at = approved_at + timedelta(days=14)
         def stamp(value): return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00","Z")
-        jid = "WM-" + base64.b32encode(secrets.token_bytes(13)).decode("ascii")[:20]
+        # Stable HMAC of the verified WM job reference: a repeated enrollment
+        # for the same order yields the same tracking ID. The raw reference is
+        # never emitted in the reader or customer message. Duplicating a row
+        # fails the reader closed; the owner should update that row in place.
+        job_key = hmac.new(self.secret.encode(), ("WM-tracking-job-v1:" + job_ref).encode(), hashlib.sha256).digest()
+        jid = "WM-" + base64.b32encode(job_key).decode("ascii")[:20]
         values = ("WM", jid, line_key, phone_key, name, status, APPROVED, stamp(approved_at), stamp(expire_at))
         return Reply("เตรียมแถวสำหรับทะเบียน WM ส่วนตัวแล้ว (ยังไม่ได้บันทึก)\n"
-                     "บันทึกรหัสติดตามกับเลขงาน WM ที่ตรวจสอบไว้ในทะเบียนแอดมิน และคัดลอกแถวด้านล่างเข้าชีตติดตามงาน\n\n"
+                     "ตรวจรหัสติดตามในทะเบียนแอดมินก่อน หากมีแล้วให้แก้แถวเดิม ไม่เพิ่มซ้ำ; ถ้าใหม่ให้จับคู่เลขงาน WM ที่ตรวจไว้และวางแถวด้านล่างในชีตติดตามงาน\n\n"
                      + "\t".join(values))
 
     def resolve(self, source, selected):
         action, phone = selected
         if action == "prompt": return Reply(PROMPT if self.enabled else FALLBACK_PROMPT,card_kind="verification")
+        if action == "enroll_prompt":
+            return Reply("หากต้องการเพิ่มงานอีกหนึ่งรายการ พิมพ์ ผูกงานเพิ่ม ตามด้วยเบอร์ที่เคยแจ้งกับ WM เช่น ผูกงานเพิ่ม 08XXXXXXXX ในแชตส่วนตัวนี้ค่ะ" if self.enabled else FALLBACK_PROMPT)
         if action == "private": return Reply(PRIVATE_ONLY)
         if action == "cancel": return Reply(CANCEL)
         if action == "limited": return Reply(HANDOFF, card_kind="admin_pending")
-        if action != "lookup" or not self.enabled:
+        if action not in {"lookup", "enroll"} or not self.enabled:
             return Reply(HANDOFF, True, "admin_pending")
         # Independent check because no request handler can supply arbitrary userId.
         if source.get("type") != "user":
@@ -296,12 +314,14 @@ class TrackingService:
             line, ph = identity_keys(self.secret, source.get("userId", ""), phone)
         except Exception:
             return Reply(HANDOFF, True, "admin_pending")
-        try:
-            rows = self.read_rows()
-            found = find_approved_jobs(rows, line, ph, self.now())
-        except Exception:
-            # Never log credentials, IDs, worksheet contents, phone, or exceptions.
-            found = None
+        found = None
+        if action == "lookup":
+            try:
+                rows = self.read_rows()
+                found = find_approved_jobs(rows, line, ph, self.now())
+            except Exception:
+                # Never log credentials, IDs, worksheet contents, phone, or exceptions.
+                pass
         if not found:
             code = self._issue_enrollment(line, ph)
             # Identical generic response for unknown, mis-matched, expired,

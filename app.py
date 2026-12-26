@@ -399,23 +399,34 @@ WM_TRACKING_SHEET_ID = os.environ.get("WM_TRACKING_SHEET_ID", "").strip()
 WM_TRACKING_SECRET = os.environ.get("WM_TRACKING_SECRET", "")
 WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON = os.environ.get("WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON", "")
 
-def _read_tracking_rows():
+def _tracking_reader_info():
+    """Structural readiness only; owner must independently verify ACL first."""
     forbidden = {GOOGLE_SHEET_ID, WM_JOBS_SHEET_ID, WM_CRM_SHEET_ID,
                  WM_LEDGER_SHEET_ID, WM_DOCS_SHEET_ID}
     if (not WM_TRACKING_ENABLED
         or not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", WM_TRACKING_SHEET_ID)
         or WM_TRACKING_SHEET_ID in forbidden
         or not WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON):
-        raise RuntimeError("tracking private reader is not configured")
+        return None
     # Separate credential must have Viewer access solely to the dedicated
     # tracking read model, not access to the original accounting workbook.
-    info = json.loads(WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON)
-    if not isinstance(info, dict) or not info.get("client_email"):
-        raise RuntimeError("tracking viewer is not configured")
-    if GOOGLE_SERVICE_ACCOUNT_JSON:
-        intake_info = json.loads(GOOGLE_SERVICE_ACCOUNT_JSON)
-        if info.get("client_email") == intake_info.get("client_email"):
-            raise RuntimeError("tracking requires a separate viewer identity")
+    try:
+        info = json.loads(WM_TRACKING_GOOGLE_SERVICE_ACCOUNT_JSON)
+        if not isinstance(info, dict) or not info.get("client_email"):
+            return None
+        if GOOGLE_SERVICE_ACCOUNT_JSON:
+            intake_info = json.loads(GOOGLE_SERVICE_ACCOUNT_JSON)
+            if info.get("client_email") == intake_info.get("client_email"):
+                return None
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return info
+
+
+def _read_tracking_rows():
+    info = _tracking_reader_info()
+    if info is None:
+        raise RuntimeError("tracking private reader is not configured")
     creds = Credentials.from_service_account_info(
         info, scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"])
     creds.refresh(GoogleAuthRequest())
@@ -428,7 +439,7 @@ def _read_tracking_rows():
     return response.json().get("values")
 
 tracking_service = TrackingService(
-    enabled=WM_TRACKING_ENABLED,
+    enabled=_tracking_reader_info() is not None,
     secret=WM_TRACKING_SECRET,
     read_rows=_read_tracking_rows,
 )
@@ -444,7 +455,7 @@ def _send_tracking_reply(source, selection, reply_token, event_key):
                 headers={"Authorization": "Bearer " + LINE_ACCESS_TOKEN,
                          "Content-Type": "application/json"},
                 json={"replyToken": reply_token,
-                       "messages": [make_line_message(result, allow_status=True)]},
+                       "messages": [make_line_message(result, allow_status=tracking_service.enabled)]},
                 timeout=10)
             response.raise_for_status()
         except requests.RequestException:
