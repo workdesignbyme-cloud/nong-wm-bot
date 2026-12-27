@@ -23,6 +23,7 @@ from wm_intake import handle_intake, is_intake_request
 from wm_tracking import TrackingService, is_admin_command
 from wm_tracking_card import make_line_message
 from wm_payment_preview import is_preview_command, payment_preview
+from wm_payment_gate import DisabledPaymentPilot, dispatch_payment
 
 # Secrets are intentionally read ONLY from Render Environment Variables.
 LINE_ACCESS_TOKEN = os.environ.get("LINE_ACCESS_TOKEN", "").strip()
@@ -1111,6 +1112,9 @@ def health():
     return "WM Design LINE bot is running", 200
 
 
+# Isolated pilot: no endpoint, credentials, routes, data access, or production financial writes.
+_payment_pilot = DisabledPaymentPilot()
+
 @app.post("/callback")
 def callback():
     raw_body = request.get_data(cache=False)
@@ -1180,6 +1184,25 @@ def callback():
             image_b64 = _download_line_image(message.get("id", ""))
         elif message_type == "text":
             text = message.get("text", "")
+            # Payment pilot must be consumed before generic tasks, relays, AI or queues.
+            payment_decision = dispatch_payment(
+                text, signature_verified=signature_verified, source=source,
+                admin_id=ADMIN_LINE_USER_ID, flow=_payment_pilot,
+            )
+            if payment_decision.consumed:
+                if payment_decision.reply is not None and LINE_ACCESS_TOKEN:
+                    try:
+                        requests.post(
+                            "https://api.line.me/v2/bot/message/reply",
+                            headers={"Authorization": f"Bearer {LINE_ACCESS_TOKEN}",
+                                     "Content-Type": "application/json"},
+                            json={"replyToken": reply_token, "messages": [
+                                {"type": "text", "text": payment_decision.reply[:4900]}
+                            ]}, timeout=15,
+                        ).raise_for_status()
+                    except requests.RequestException:
+                        app.logger.warning("Private payment pilot reply failed")
+                continue
             # Consume this exact command before any task, relay, contact alert, log or AI.
             # Only the verified private admin chat can receive the arithmetic preview.
             if is_preview_command(text):
@@ -1289,5 +1312,6 @@ def callback():
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
+
 
 
