@@ -8,6 +8,8 @@ import unittest
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
 
+from wm_payment_preview import is_preview_command, payment_preview
+from wm_payment_gate import DisabledPaymentPilot, dispatch_payment
 from wm_tracking import (HEADER, HANDOFF, PRIVATE_ONLY, PROMPT, FALLBACK_PROMPT, CANCEL,
                          MAX_ROWS, TrackingService, identity_keys, normalize_phone,
                          find_approved_jobs, is_admin_command, ADMIN_DENIED)
@@ -222,6 +224,8 @@ class SignedWebhookTests(unittest.TestCase):
                         WM_DASHBOARD_RELAY_URL="https://example.invalid",
                         WM_DASHBOARD_RELAY_SECRET="x"*32, LINE_OA_CHAT_URL="https://manager.line.biz/",
                         tracking_service=self.service, _send_tracking_reply=tracking_reply, is_admin_command=is_admin_command,
+                        is_preview_command=is_preview_command, payment_preview=payment_preview,
+                        dispatch_payment=dispatch_payment, _payment_pilot=DisabledPaymentPilot(),
                         _claim_contact_event=claim, threading=SimpleNamespace(Thread=Thread, Timer=Timer),
                         send_wm_dashboard_notice=lambda *a: self.relay.append(a),
                         notify_admin_contact=lambda *a: self.alerts.append(a),
@@ -272,3 +276,4 @@ class SignedWebhookTests(unittest.TestCase):
         self.assertFalse(self.sent)
 
 if __name__ == "__main__": unittest.main()
+
