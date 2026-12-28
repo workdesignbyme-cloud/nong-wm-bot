@@ -35,9 +35,9 @@ def _verification(reply, pending=False, secure=False):
     contents=[
         _text("รอแอดมินตรวจสอบ" if pending else "รอข้อมูลสำหรับตรวจสอบ",ESPRESSO,"lg","bold"),
         _text("ยังไม่ได้ยืนยันสถานะงานจริง" if pending else
-              "ระบุเบอร์โทรที่เคยแจ้งกับ WM Design",MUTED,"sm"),
+              "ระบุเบอร์โทรที่เคยแจ้ง หรือชื่อพร้อมเบอร์ใหม่",MUTED,"sm"),
         {"type":"separator","color":LIGHT},
-        _row("1. ส่งเบอร์โทรในแชตส่วนตัว",not pending),
+        _row("1. ส่งเบอร์โทร หรือชื่อและเบอร์ใหม่",not pending),
         _row("2. แอดมินตรวจเจ้าของงาน",pending),
         _row("3. รับแจ้งสถานะงาน",False),
         {"type":"separator","color":LIGHT},
