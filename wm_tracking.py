@@ -10,6 +10,7 @@ import hmac
 import re
 import secrets
 import threading
+import unicodedata
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
@@ -27,12 +28,19 @@ ALLOWED_STATUS = frozenset((
 ))
 PROMPT = ("เช็คสถานะงาน WM Design ได้ค่ะ 🔎\n"
           "พิมพ์เบอร์โทรที่แจ้งไว้กับแอดมิน เช่น ติดตามงาน 08XXXXXXXX\n"
-          "ครั้งแรกแอดมินจะตรวจสอบและผูกบัญชี LINE กับงานของคุณก่อนนะคะ")
+          "ครั้งแรกแอดมินจะตรวจสอบและผูกบัญชี LINE กับงานของคุณก่อนนะคะ\n"
+          "หากยังไม่ได้แจ้งเบอร์ พิมพ์ เพิ่มเบอร์ติดตามงาน ชื่อของคุณ | เบอร์โทร")
 FALLBACK_PROMPT = ("ติดตามงาน WM Design ได้ค่ะ 🔎\n"
                    "ส่งเบอร์โทรที่เคยแจ้งไว้กับ WM และเลขอ้างอิงงาน (ถ้ามี) ในแชตส่วนตัวนี้นะคะ\n"
+                   "หากยังไม่ได้แจ้งเบอร์ พิมพ์ เพิ่มเบอร์ติดตามงาน ชื่อของคุณ | เบอร์โทร\n"
                    "แอดมินจะตรวจสอบเจ้าของงานและแจ้งสถานะให้ค่ะ ยังไม่เปิดค้นหาอัตโนมัติ")
 HANDOFF = ("ยังไม่สามารถยืนยันข้อมูลติดตามงานได้ค่ะ "
            "แอดมินจะช่วยตรวจสอบผ่านแชตส่วนตัวนี้นะคะ")
+CONTACT_PROMPT = ("หากยังไม่ได้แจ้งเบอร์โทร กรุณาพิมพ์ในแชตส่วนตัวนี้ค่ะ\n"
+                  "เพิ่มเบอร์ติดตามงาน ชื่อที่ใช้สั่งงาน | เบอร์โทรมือถือ\n"
+                  "แอดมินจะตรวจสอบว่าเป็นงานของคุณก่อนอัปเดตเบอร์นะคะ")
+CONTACT_RECEIVED = ("รับคำขออัปเดตเบอร์แล้วค่ะ แอดมินจะตรวจสอบชื่อและเจ้าของงานก่อนบันทึก "
+                    "ยังไม่ได้เปลี่ยนเบอร์หรือยืนยันสถานะงานนะคะ")
 PRIVATE_ONLY = "เพื่อความเป็นส่วนตัว โปรดใช้เมนูติดตามงานในแชต LINE ส่วนตัวกับ WM Design นะคะ"
 CANCEL = "ยกเลิกการตรวจสอบสถานะงานแล้วค่ะ"
 ADMIN_DENIED = "ไม่สามารถใช้คำสั่งจัดเตรียมทะเบียนติดตามงานได้ค่ะ"
@@ -44,6 +52,8 @@ def is_admin_command(text):
     return isinstance(text, str) and bool(_ADMIN_PREFIX.match(text.strip()))
 
 _COMMAND = re.compile(r"^(?:ขอ)?(?:ติดตาม(?:สถานะ)?งาน|เช[็ค็ก]+สถานะงาน)(?:\s+(.*))?$", re.I)
+_CONTACT_COMMAND = re.compile(r"^เพิ่มเบอร์ติดตามงาน(?:\s+(.*))?$", re.I | re.S)
+_CONTACT_PREFIX = re.compile(r"^เพิ่มเบอร์ติดตามงาน", re.I)
 _PHONE = re.compile(r"^(?:0[1-9]\d{7,8}|\+?66[1-9]\d{7,8})$", re.ASCII)
 _UID = re.compile(r"^U[0-9a-f]{32}$", re.ASCII)
 _DIGEST = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
@@ -140,6 +150,29 @@ def find_approved_jobs(rows, line_key, phone_key, now):
         return None
     return matches[0][0], [status for _, status in matches]
 
+def normalize_contact_name(value):
+    if not isinstance(value, str) or len(value) > 120:
+        return None
+    value = " ".join(unicodedata.normalize("NFC", value).split())
+    return value.casefold() if _safe_name(value) else None
+
+def normalize_mobile(value):
+    phone = normalize_phone(value)
+    return phone if phone and re.fullmatch(r"66[689][0-9]{8}", phone) else None
+
+def parse_contact_claim(value):
+    """Exact name | mobile. Never guess names or extract numbers from free text."""
+    if not isinstance(value, str) or len(value) > 120:
+        return None
+    parts = [part.strip() for part in value.split("|")]
+    if len(parts) != 2:
+        match = re.fullmatch(r"(?:ชื่อ(?:ลูกค้า)?)[ :：]+([^\n]+)\n(?:เบอร์(?:โทร(?:ศัพท์)?)?|มือถือ)[ :：]+([^\n]+)", value.strip())
+        if not match:
+            return None
+        parts = list(match.groups())
+    name, phone = normalize_contact_name(parts[0]), normalize_mobile(parts[1])
+    return (name, phone) if name and phone else None
+
 class TrackingService:
     """Bounded in-process sessions and rate limiter; default-disabled read path."""
     def __init__(self, enabled=False, secret="", read_rows=None, *, monotonic=time.monotonic,
@@ -172,13 +205,19 @@ class TrackingService:
         """
         if not isinstance(source, dict) or not isinstance(text, str):
             return None
-        text = text.strip()
+        text = text.strip().lstrip("\ufeff\u200b\u2060 \t\r\n").strip()
         if is_admin_command(text):
             return ("admin", text[:500])
         # A long tracking-prefixed input is still sensitive; do not relay it.
         # Avoid running an unrestricted regex against large webhook messages.
         long_input = len(text) > 120
-        if long_input:
+        contact = False
+        if _CONTACT_PREFIX.match(text[:120]):
+            contact = True
+            command = _CONTACT_COMMAND.fullmatch(text) if not long_input else None
+            if not command:
+                command = _CONTACT_COMMAND.fullmatch("เพิ่มเบอร์ติดตามงาน malformed")
+        elif long_input:
             prefix = re.match(r"^(?:ขอ)?(?:ติดตาม(?:สถานะ)?งาน|เช[็ค็ก]+สถานะงาน)(?:\s|$)", text[:120], re.I)
             command = _COMMAND.fullmatch("ติดตามงาน malformed") if prefix else None
         else:
@@ -201,8 +240,11 @@ class TrackingService:
                     if len(self.sessions) >= self.max_users and key not in self.sessions:
                         return ("handoff", None)
                     self.sessions[key] = now + self.session_ttl
-                    return ("prompt", None)
-                phone = normalize_phone(arg)
+                    return ("contact_prompt" if contact else "prompt", None)
+                phone = parse_contact_claim(arg) if contact else normalize_phone(arg)
+            elif pending and (parse_contact_claim(text) or re.match(r"^ชื่อ(?:ลูกค้า)?[ :：]", text)):
+                contact = True
+                phone = parse_contact_claim(text)
             elif pending:
                 # A normal standalone phone, with optional natural เบอร์ label.
                 # A non-tracking message is not consumed, preserving other bot work.
@@ -227,7 +269,7 @@ class TrackingService:
             self.attempts[key] = attempts
             self.global_attempts.append(now)
             self.sessions[key] = now + self.session_ttl
-            return ("lookup", phone) if phone else ("handoff", None)
+            return ("contact_claim" if contact else "lookup", phone) if phone else (("contact_prompt", None) if contact else ("handoff", None))
 
     def _issue_enrollment(self, line_key, phone_key):
         """One-time proof of origin: a signed private LINE request and phone hash.
@@ -284,6 +326,11 @@ class TrackingService:
     def resolve(self, source, selected):
         action, phone = selected
         if action == "prompt": return Reply(PROMPT if self.enabled else FALLBACK_PROMPT,card_kind="verification")
+        if action == "contact_prompt": return Reply(CONTACT_PROMPT)
+        if action == "contact_claim":
+            # Fallback only: request stays inside original OA conversation.
+            # Generic admin alert, no read, write, or actual ownership claim.
+            return Reply(CONTACT_RECEIVED, True) if source.get("type") == "user" else Reply(PRIVATE_ONLY)
         if action == "private": return Reply(PRIVATE_ONLY)
         if action == "cancel": return Reply(CANCEL)
         if action == "limited": return Reply(HANDOFF, card_kind="admin_pending")
