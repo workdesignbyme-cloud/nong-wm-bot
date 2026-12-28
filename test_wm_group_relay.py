@@ -49,6 +49,23 @@ class TestRelay(unittest.TestCase):
         self.assertEqual(self.post([self.event("ผูกงานเข้า WM-TESTCODE12345678")]).status_code,200)
         self.assertEqual(self.calls[0][2]["kind"],"pair")
         self.assertNotIn("TESTCODE",json.dumps(self.calls[1][2]))
+        self.assertRegex(self.calls[1][2]["scopeHash"], r"^[A-Za-z0-9_-]{43}$")
+        self.assertEqual(self.calls[1][2]["scopeHash"], self.calls[1][2]["ownerHash"])
+        self.assertNotIn("U" + "1"*32, json.dumps(self.calls[1][2]))
+    def test_group_pair_hash(self):
+        self.stage_status = "PAIRED"
+        event = self.event("ผูกงานเข้า WM-TESTCODE12345678")
+        event["source"]={"type":"group","groupId":"C"+"2"*32,"userId":"U"+"1"*32}
+        self.assertEqual(self.post([event]).status_code,200)
+        p=self.calls[1][2]
+        self.assertNotEqual(p["scopeHash"],p["ownerHash"])
+        self.assertNotIn("C"+"2"*32,json.dumps(p))
+    def test_pair_with_bad_source_does_not_bind(self):
+        self.stage_status = "PAIRED"
+        event = self.event("ผูกงานเข้า WM-TESTCODE12345678")
+        event["source"]={"type":"room","roomId":"R"+"2"*32,"userId":"U"+"1"*32}
+        self.assertEqual(self.post([event]).status_code,200)
+        self.assertEqual(len(self.calls),1)
     def test_legacy_passthrough(self):
         self.assertEqual(self.post([self.event("สรุป")]).status_code,200)
         self.assertEqual(len(self.calls),1)
