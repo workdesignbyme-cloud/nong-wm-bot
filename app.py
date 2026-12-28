@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import requests
 from flask import Flask, request, send_file
+from wm_group_relay import register_wm_group_routes
 from google.oauth2.service_account import Credentials
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from promo_campaign import build_monthly_artwork_png, decrypt_recipient_id, encrypt_recipient_id
@@ -53,6 +54,7 @@ PUBLIC_BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://nong-wm-bot.onr
 PORT = int(os.environ.get("PORT", "5005"))
 
 app = Flask(__name__)
+register_wm_group_routes(app)
 app.logger.setLevel(logging.INFO)
 
 PORTFOLIO_URL = "https://www.facebook.com/workdesignbymephuketV2"
