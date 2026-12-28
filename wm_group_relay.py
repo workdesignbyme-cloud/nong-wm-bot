@@ -62,6 +62,27 @@ def _post_apps_script(url, key, kind, payload, http=requests):
             return {"service": "wm-legacy-v1", "status": "OK"}
         raise ValueError("bridge invalid response")
 
+def _binding(source):
+    """Hash only the verified LINE user and conversation; never return raw IDs."""
+    if not isinstance(source, dict):
+        return None
+    user = source.get("userId")
+    if not isinstance(user, str) or not re.fullmatch(r"U[0-9a-fA-F]{32}", user):
+        return None
+    st = source.get("type")
+    if st == "user":
+        scope = "user|" + user
+    elif st == "group":
+        group = source.get("groupId")
+        if not isinstance(group, str) or not re.fullmatch(r"C[0-9a-fA-F]{32}", group):
+            return None
+        scope = "group|" + group
+    else:
+        return None
+    def digest(s):
+        return base64.urlsafe_b64encode(hashlib.sha256(s.encode("utf-8")).digest()).decode("ascii").rstrip("=")
+    return {"scopeHash": digest(scope), "ownerHash": digest("user|" + user)}
+
 def _config(env):
     conf = {name: env.get(name, "") for name in (
         "WM_JOBS_GROUP_LINE_SECRET", "WM_JOBS_STAGE_URL", "WM_JOBS_STAGE_KEY",
@@ -146,8 +167,13 @@ def register_wm_group_routes(app, env=os.environ, bridge=_post_apps_script, cloc
                     reply_token = event.get("replyToken")
                     if isinstance(reply_token, str) and reply_token:
                         try:
-                            outcome = bridge(conf["WM_JOBS_LEGACY_URL"], conf["WM_JOBS_LEGACY_KEY"], "wm-legacy-v1",
-                                             {"kind": "status", "status": status, "eventId": event_id, "replyToken": reply_token})
+                            status_payload = {"kind": "status", "status": status, "eventId": event_id, "replyToken": reply_token}
+                            if status == "PAIRED":
+                                binding = _binding(event.get("source"))
+                                if not pairing or not binding:
+                                    raise ValueError("invalid binding")
+                                status_payload.update(binding)
+                            outcome = bridge(conf["WM_JOBS_LEGACY_URL"], conf["WM_JOBS_LEGACY_KEY"], "wm-legacy-v1", status_payload)
                             if outcome.get("service") != "wm-legacy-v1" or outcome.get("status") not in ("OK", "DUPLICATE"):
                                 app.logger.warning("WM intake status reply not confirmed")
                         except Exception:
