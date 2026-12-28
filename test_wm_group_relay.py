@@ -1,7 +1,7 @@
 import json
 import unittest
 from flask import Flask
-from wm_group_relay import register_wm_group_routes, _sig, _envelope, _post_apps_script, _valid_endpoint
+from wm_group_relay import register_wm_group_routes, _sig, _envelope, _post_apps_script, _valid_endpoint, _stage_bridge_probe, _PAIR
 
 ENV = {"WM_JOBS_GROUP_LINE_SECRET": "synthetic-line-secret",
        "WM_JOBS_STAGE_URL": "https://script.google.com/macros/s/" + "a"*40 + "/exec",
@@ -104,4 +104,14 @@ class TestRelay(unittest.TestCase):
             def get(self,*args,**kwargs): raise AssertionError("must not fetch")
         with self.assertRaises(ValueError):
             _post_apps_script(ENV["WM_JOBS_STAGE_URL"],ENV["WM_JOBS_STAGE_KEY"],"wm-intake-v1",{"kind":"health"},http=Fake())
+    def test_startup_probe_has_no_real_data_or_valid_pair(self):
+        calls=[]
+        def mock(url,key,kind,payload):
+            calls.append(payload)
+            return {"service":"wm-private-intake-v1","status":"READY" if payload["kind"]=="health" else "DENIED"}
+        self.assertEqual(_stage_bridge_probe(self.app, ENV, mock),("READY","DENIED"))
+        self.assertEqual(calls[0],{"kind":"health"})
+        self.assertFalse(_PAIR.fullmatch(calls[1]["event"]["message"]["text"]))
+        self.assertEqual(calls[1]["event"]["source"]["userId"], "U"+"0"*32)
+        self.assertNotIn("replyToken",calls[1]["event"])
 if __name__ == "__main__": unittest.main()

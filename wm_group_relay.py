@@ -96,8 +96,34 @@ def _config(env):
         return None
     return conf
 
+
+
+def _stage_bridge_probe(app, conf, bridge):
+    """No data or access changes: test live signing with a fixed invalid pair."""
+    allowed = {"READY", "DENIED", "ERROR", "BUSY"}
+    def check(payload):
+        try:
+            value = bridge(conf["WM_JOBS_STAGE_URL"], conf["WM_JOBS_STAGE_KEY"],
+                           "wm-intake-v1", payload)
+            status = (value.get("status") if isinstance(value, dict)
+                      and value.get("service") == "wm-private-intake-v1" else None)
+            return status if status in allowed else "UNEXPECTED"
+        except Exception:
+            return "TRANSPORT_ERROR"
+    health = check({"kind":"health"})
+    # Deliberately not a valid pairing command: cannot bind the synthetic actor.
+    pair = check({"kind":"pair", "event":{"type":"message",
+                  "source":{"type":"user", "userId":"U"+"0"*32},
+                  "message":{"type":"text", "text":"TEST ONLY - not a pairing code"}}})
+    app.logger.warning("WM bridge probe: health=%s invalid_pair=%s", health, pair)
+    return health, pair
+
 def register_wm_group_routes(app, env=os.environ, bridge=_post_apps_script, clock=time.time):
     """Separate channel endpoint; existing /callback remains untouched."""
+    if env is os.environ and bridge is _post_apps_script:
+        startup_conf = _config(env)
+        if startup_conf is not None:
+            threading.Thread(target=_stage_bridge_probe, args=(app, startup_conf, bridge), daemon=True).start()
     seen = {}
     inflight = set()
     lock = threading.Lock()
