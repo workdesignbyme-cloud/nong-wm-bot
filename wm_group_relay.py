@@ -120,10 +120,6 @@ def _stage_bridge_probe(app, conf, bridge):
 
 def register_wm_group_routes(app, env=os.environ, bridge=_post_apps_script, clock=time.time):
     """Separate channel endpoint; existing /callback remains untouched."""
-    if env is os.environ and bridge is _post_apps_script:
-        startup_conf = _config(env)
-        if startup_conf is not None:
-            threading.Thread(target=_stage_bridge_probe, args=(app, startup_conf, bridge), daemon=True).start()
     seen = {}
     inflight = set()
     lock = threading.Lock()
