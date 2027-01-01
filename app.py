@@ -170,18 +170,113 @@ def _estimate_candidates():
     except (ValueError, TypeError):
         return []
 
-def _estimate_price_reply(text, image_received=False):
-    """None means not a price lookup. An empty/unmatched catalog never guesses."""
-    text = str(text or "").strip()
-    if not _PRICE_INTENT.search(text):
-        return None
-    if image_received or _PAYMENT_OR_RECORD.search(text) or _ESTIMATE_FORBIDDEN.search(text):
-        return ADMIN_REVIEW_REPLY
-    # Strict full-message match: strip only known request words/polite endings.
+
+# Admin-approved public prices for new work, effective 1 January 2570.
+# Keep the historic reference catalog untouched; explicit superseding rates are
+# presented first and unsupported/ambiguous variants require admin review.
+_YEAR_2570_ADMIN = (
+    "เป็นราคาอ้างอิงสำหรับงานใหม่ปี 2570 ไม่ใช่ใบเสนอราคาหรือราคายืนยัน "
+    "แอดมินต้องตรวจแบบ วัสดุ ขนาด จำนวน ราคา และยืนยันใบเสนอราคาก่อนค่ะ "
+    "งานที่ตกลงราคาไว้แล้วคงเดิม"
+)
+_YEAR_2570_FREE_DESIGN = (
+    "สิทธิ์ปี 2570: ลูกค้าเก่าหรือผู้ที่แอด LINE OA น้อง WM ดีไซน์ "
+    "ฟรีค่าออกแบบทุกแบบเมื่อยืนยันสั่งผลิตงานจริงกับ WM Design "
+    "(รวมงานเมนูและโลโก้ที่นำไปผลิตจริง) "
+    "งานออกแบบอย่างเดียวคิดค่าแบบตามเรตปกติ แอดมินยืนยันสิทธิ์และราคาผลิตตามสเปกจริงก่อนค่ะ"
+)
+_YEAR_2570_RATES = (
+    (("ไวนิลพร้อมไฟล์พิมพ์", "ไวนิลไฟล์พร้อมพิมพ์", "ไวนิลมีไฟล์พร้อมพิมพ์", "ไวนิลพร้อมไฟล์", "พิมพ์ไวนิลไฟล์พร้อม", "พิมพ์ไวนิลพร้อมไฟล์", "print-ready vinyl", "vinyl print-ready"),
+     "ไวนิลพร้อมไฟล์พิมพ์ 350–450 บาท/ตร.ม. งานชิ้นเล็กขั้นต่ำ 350 บาท", ("ตร.ม.", "ตารางเมตร", "sqm", "m2")),
+    (("ออกแบบใหม่", "ออกแบบ", "ค่าออกแบบ", "ค่าแบบ", "ออกแบบกราฟิกใหม่", "ค่าออกแบบใหม่", "ค่าแบบใหม่", "new design"),
+     "งานออกแบบใหม่ 1,500–4,500 บาท/แบบ ตามความซับซ้อน แยกค่าผลิต", ("แบบ", "design")),
+    (("ออกแบบเมนู", "ค่าออกแบบเมนู", "ออกแบบเมนูอาหาร", "ค่าแบบเมนู", "menu design"),
+     "ออกแบบเมนู เริ่ม 1,000 บาท/หน้า แยกค่าผลิต", ("หน้า", "page")),
+    (("สติกเกอร์ขาว UV ไดคัทออกเป็นดวง", "สติกเกอร์ขาว UV ไดคัทออกเป็นดวงๆ", "สติกเกอร์ขาว UV ไดคัทเป็นดวง", "สติกเกอร์ขาว UV ไดคัท", "สติกเกอร์ขาว UV+cut", "สติ๊กเกอร์ขาว UV ไดคัท", "white uv die cut sticker"),
+     "สติกเกอร์ขาว พิมพ์ UV ไดคัทเป็นดวง 2,500 บาท/ตร.ม. ค่าติดตั้งแยก", ("ตร.ม.", "ตารางเมตร", "sqm", "m2")),
+    (("ออกแบบโลโก้สำหรับธุรกิจ", "ออกแบบโลโก้ธุรกิจ", "ออกแบบโลโก้เพื่อการพาณิชย์", "โลโก้ธุรกิจ", "โลโก้สำหรับธุรกิจ", "โลโก้เพื่อการพาณิชย์", "ค่าออกแบบโลโก้ธุรกิจ", "business logo", "business logo design"),
+     "ออกแบบโลโก้สำหรับธุรกิจ 3,000–5,000 บาท/แบบ พร้อมไฟล์ AI", ("แบบ", "design")),
+)
+_YEAR_2570_PROMO_QUERIES = {
+    "โปรปี2570", "โปรโมชั่นปี2570", "โปรโมชันปี2570", "โปรฟรีค่าออกแบบ",
+    "ฟรีค่าออกแบบ", "ฟรีค่าออกแบบไหม", "ฟรีค่าแบบไหม", "ค่าแบบฟรีไหม",
+    "ออกแบบฟรีไหม", "ออกแบบฟรีทุกแบบไหม", "ฟรีค่าออกแบบทุกแบบไหม",
+    "ฟรีค่าแบบสำหรับลูกค้าเก่าไหม", "ลูกค้าเก่าฟรีค่าแบบไหม", "ลูกค้าเก่าฟรีค่าออกแบบไหม",
+    "ลูกค้าเก่าออกแบบฟรีไหม", "แอดไลน์ฟรีค่าแบบไหม", "แอดไลน์ฟรีค่าออกแบบไหม",
+    "ลูกค้าใหม่แอดไลน์ฟรีค่าแบบไหม", "ลูกค้าใหม่แอดไลน์แล้วฟรีค่าออกแบบไหม",
+    "แอดไลน์แล้วออกแบบฟรีไหม", "แอดไลน์แล้วฟรีค่าออกแบบไหม", "แอดไลน์แล้วฟรีค่าแบบไหม",
+    "สั่งผลิตจริงฟรีค่าแบบไหม", "สั่งผลิตจริงฟรีค่าออกแบบไหม", "ผลิตจริงออกแบบฟรีไหม",
+    "ผลิตจริงฟรีค่าแบบไหม", "ผลิตจริงฟรีค่าออกแบบไหม", "เงื่อนไขฟรีค่าออกแบบ",
+    "เงื่อนไขฟรีค่าแบบ", "ออกแบบอย่างเดียวฟรีไหม", "ออกแบบเมนูฟรีไหม",
+    "ออกแบบโลโก้ฟรีไหม", "ฟรีค่าออกแบบเมนูไหม", "ฟรีค่าออกแบบโลโก้ไหม",
+    "free design", "free design policy", "free design promotion"
+}
+
+def _year_2570_query(text):
+    # Accept only full, controlled phrases. No order totals, customer claims,
+    # quantities, banking, record or historical quote requests are interpreted.
     query = _PRICE_INTENT.sub("", text)
     query = re.sub(r"^(?:สวัสดี(?:ค่ะ|ครับ)?\s*)?(?:ช่วย|รบกวน|อยากทราบ|อยากรู้|ขอทราบ|ขอ|สอบถาม)\s*", "", query)
     query = re.sub(r"(?:นะคะ|หน่อยค่ะ|หน่อยครับ|ค่ะ|คะ|ครับ|please|หน่อย|เบื้องต้น|คร่าว\s*[ๆๆ]?)\s*[?!。]?$", "", query, flags=re.I)
     query = _estimate_norm(query)
+    return query
+
+def _public_2570_reply(query):
+    if query in {_estimate_norm(q) for q in _YEAR_2570_PROMO_QUERIES}:
+        return _YEAR_2570_FREE_DESIGN + "\n" + _YEAR_2570_ADMIN
+    if query in {"2570", "ปี2570", "เรต2570", "เรตปี2570", "เรตขายปี2570", "เรตขาย2570", "เรตใหม่2570", "เรตใหม่ปี2570"}:
+        return "เรตราคาขาย WM ปี 2570 (งานใหม่)\n" + "\n".join("• " + r[1] for r in _YEAR_2570_RATES) + "\n" + _YEAR_2570_FREE_DESIGN + "\n" + _YEAR_2570_ADMIN
+    if query.count("ปี2570") == 1:
+        query = query.replace("ปี2570", "", 1)
+    for aliases, rate, units in _YEAR_2570_RATES:
+        exact = {_estimate_norm(a) for a in aliases}
+        permitted = set(exact)
+        for alias in exact:
+            for unit in units:
+                permitted.add(alias + _estimate_norm(unit))
+                permitted.add(alias + "ต่อ" + _estimate_norm(unit))
+        if query in permitted:
+            return rate + "\n" + _YEAR_2570_FREE_DESIGN + "\n" + _YEAR_2570_ADMIN
+    return None
+
+def _superseded_legacy_estimate(desc, category, aliases):
+    # Block old estimates which are superseded or mix a historic design
+    # charge with production. Unchanged, separate product/print pricing remains
+    # available through the existing strict exact-spec catalog lookup.
+    terms = " ".join([_estimate_norm(desc), _estimate_norm(category), *aliases])
+    if any(s in terms for s in ("ออกแบบ", "ค่าแบบ", "ค่าออกแบบ", "designfee", "artwork", "+aw", "แบบ+ไฟล์", "ราคาแบบ+ไฟล์")):
+        return True
+    if _estimate_norm(desc) in {"logo", "โลโก้", "โลโก้ทั่วไป", "โลโก้ธุรกิจ", "logodesign", "businesslogo"}:
+        return True
+    if ("ไวนิล" in terms or "vinyl" in terms) and not any(
+        s in terms for s in ("ตู้ไฟ", "จีน", "คัทเอา", "คัทเอาท์", "cutout", "lightbox", "โครง", "เหล็ก", "backlit")
+    ):
+        return True
+    if ("สติกเกอร์ขาว" in terms or "สติ๊กเกอร์ขาว" in terms or "whiteuv" in terms) and "uv" in terms and any(
+        s in terms for s in ("ไดคัท", "cut", "ดวง")
+    ) and not any(s in terms for s in ("รีมูฟ", "remove", "removable")):
+        return True
+    return False
+
+def _estimate_price_reply(text, image_received=False):
+    """None means not a price or public promotion lookup. Never guess."""
+    text = str(text or "").strip()
+    is_price = bool(_PRICE_INTENT.search(text))
+    query = _year_2570_query(text)
+    public_reply = _public_2570_reply(query)
+    # Only exact, non-sensitive queries may receive public rate/promo details.
+    # The old customer phrase is an allowed promotion FAQ, never an account lookup.
+    if public_reply is not None and (is_price or query in {_estimate_norm(q) for q in _YEAR_2570_PROMO_QUERIES} or query.startswith(("ค่าออกแบบ", "ค่าแบบ", "เรต"))):
+        if image_received or _PAYMENT_OR_RECORD.search(text):
+            return ADMIN_REVIEW_REPLY
+        return public_reply
+    if not is_price:
+        # Ambiguous promo questions and claims belong to the admin, not intake/Gemini.
+        if re.search(r"ฟรีค่า(?:ออก)?แบบ|ออกแบบฟรี|ค่า(?:ออก)?แบบฟรี|free\s*design", text, re.I):
+            return ADMIN_REVIEW_REPLY
+        return None
+    if image_received or _PAYMENT_OR_RECORD.search(text) or _ESTIMATE_FORBIDDEN.search(text):
+        return ADMIN_REVIEW_REPLY
     matches = []
     for item in _estimate_candidates():
         desc, category, unit, quantity, size, low, high, aliases = item
@@ -211,7 +306,7 @@ def _estimate_price_reply(text, image_received=False):
                 if not ns and quantity is None:
                     permitted.add(alias+"ต่อ"+_estimate_norm(unit))
                     permitted.add(alias+_estimate_norm(unit))
-        if query in permitted:
+        if query in permitted and not _superseded_legacy_estimate(desc, category, aliases):
             matches.append(item)
     if len(matches) != 1:
         return _ESTIMATE_DETAIL_REPLY
